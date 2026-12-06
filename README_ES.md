@@ -114,8 +114,9 @@ puede verse mejor en algunos contenidos a cambio de más CPU.
   scrubbing, timestamps al pasar el ratón, pantalla completa y controles
   que se ocultan solos, marcas de capítulo, miniaturas al pasar el ratón
   por la barra, subtítulos (texto e imagen) y cambio de pistas de audio y
-  subtítulos. La conversión YUV→RGB se hace en un shader wgpu (la CPU solo
-  escala; `RTV_GPU_YUV=0` vuelve al camino por CPU).
+  subtítulos. El escalado y la conversión YUV→RGB se hacen en la GPU (shader
+  wgpu; el decoder entrega los planos a tamaño nativo; `RTV_GPU_YUV=0` vuelve
+  al camino por CPU).
 - **Subtítulos softsub (opt-in)**: por defecto no se muestra ningún
   subtítulo. Con `--sub` (sin valor) se usa la pista de texto embebida del
   contenedor (MKV/MP4), y con `--sub fichero.srt` (o `.ass`) se carga un

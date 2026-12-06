@@ -137,9 +137,17 @@ impl Scaler {
         let ci = crate::color::info(frame);
         let rgb_src = matches!(src.format(), Pixel::RGB24 | Pixel::BGR24 | Pixel::RGBA | Pixel::BGRA | Pixel::GBRP | Pixel::PAL8);
         if yuv_ok && ci.hdr.is_none() && !rgb_src {
-            // Scale only (no color math): 4:2:0 at even dims.
-            let out = self.scale(src, &ci, Pixel::YUV420P, dst_w.max(2) & !1, dst_h.max(2) & !1)?;
-            return Some(pack_yuv420(out, pts, serial, crate::color::YuvMeta { matrix: ci.matrix, full_range: ci.full_range }));
+            let meta = crate::color::YuvMeta { matrix: ci.matrix, full_range: ci.full_range };
+            let (w, h) = yuv_out_dims(src.width(), src.height(), dst_w, dst_h);
+            // Already planar 4:2:0 8-bit at the size we want (the usual
+            // software-decoded H.264/HEVC/AV1/VP9): no sws at all.
+            if (w, h) == (src.width(), src.height()) && matches!(src.format(), Pixel::YUV420P | Pixel::YUVJ420P) {
+                return Some(pack_yuv420(src, pts, serial, meta));
+            }
+            // Otherwise only a format change and/or a big downscale
+            // (no color math: the GPU applies the matrix).
+            let out = self.scale(src, &ci, Pixel::YUV420P, w, h)?;
+            return Some(pack_yuv420(out, pts, serial, meta));
         }
         let out = self.scale(src, &ci, crate::color::out_format(&ci), dst_w, dst_h)?;
         Some(match ci.hdr {
@@ -229,6 +237,21 @@ pub struct RgbFrame {
     /// (w/2)×(h/2)) for the GUI's GPU conversion, not RGB24.
     #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub yuv: Option<crate::color::YuvMeta>,
+}
+
+/// Size of a YUV frame for the GUI (`src` = decoded size, `dst` = the
+/// window fit). The GPU samples it bilinearly into the window, so the
+/// decoder keeps the NATIVE size (no CPU scaling) unless the window is
+/// over 2× smaller: there bilinear sampling would alias (it reads only
+/// 2×2 texels per pixel), so sws shrinks it to the fit first. Even
+/// dims (4:2:0).
+fn yuv_out_dims(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32) {
+    let (w, h) = if src_w <= dst_w.saturating_mul(2) && src_h <= dst_h.saturating_mul(2) {
+        (src_w, src_h)
+    } else {
+        (dst_w, dst_h)
+    };
+    (w.max(2) & !1, h.max(2) & !1)
 }
 
 /// Planar YUV420P frame (with stride) → contiguous Y|U|V planes.
@@ -523,7 +546,13 @@ pub fn spawn<P: AsRef<Path>>(
     // capped at 4-8 so we don't eat all the RAM. With bounded(2) the
     // decoder sat BLOCKED through the startup hold and then never
     // recovered the deficit (a fixed -580 ms).
-    let frame_bytes = (dst_w.max(2) as usize) * (dst_h.max(2) as usize) * 3;
+    // GUI on the GPU path: frames arrive at the source size (YUV 4:2:0,
+    // 1.5 B/px) whatever the window, so that's what the budget counts.
+    let frame_bytes = if YUV_OUT.load(Ordering::Relaxed) {
+        (src_w.max(2) as usize) * (src_h.max(2) as usize) * 3 / 2
+    } else {
+        (dst_w.max(2) as usize) * (dst_h.max(2) as usize) * 3
+    };
     let cap = (48 * 1024 * 1024 / frame_bytes.max(1)).clamp(4, 64);
     let (tx, rx) = bounded::<RgbFrame>(cap);
     let (seek_tx, seek_rx) = unbounded::<SeekReq>();
@@ -1375,6 +1404,22 @@ fn viz_frame(w: u32, h: u32, t: f64, serial: i32) -> RgbFrame {
         serial,
         data,
         yuv: None,
+    }
+}
+
+#[cfg(test)]
+mod yuv_dims_tests {
+    use super::yuv_out_dims;
+
+    #[test]
+    fn native_unless_window_much_smaller() {
+        // 1080p in a 1280x720 window, or fullscreen: native.
+        assert_eq!(yuv_out_dims(1920, 1080, 1280, 720), (1920, 1080));
+        assert_eq!(yuv_out_dims(1280, 720, 2560, 1440), (1280, 720));
+        // 4K in a 640x360 window: shrunk on the CPU to the fit.
+        assert_eq!(yuv_out_dims(3840, 2160, 640, 360), (640, 360));
+        // Odd sizes rounded down to even (4:2:0).
+        assert_eq!(yuv_out_dims(853, 481, 853, 481), (852, 480));
     }
 }
 

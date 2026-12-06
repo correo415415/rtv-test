@@ -1,9 +1,10 @@
 //! gpu_video.rs — GUI: YUV → RGB on the GPU (wgpu).
 //!
-//! With `decoder::YUV_OUT` the decoder only SCALES (sws, to the window
-//! size) and leaves SDR frames as planar YUV 4:2:0: half the bytes of
-//! RGB24, no per-pixel color math on the CPU and no RGB → RGBA
-//! expansion when uploading. Here the three planes go to R8 textures
+//! With `decoder::YUV_OUT` the decoder leaves SDR frames as planar YUV
+//! 4:2:0 at their NATIVE size (sws only for format changes or a >2×
+//! downscale, see `decoder::yuv_out_dims`): no scaling and no per-pixel
+//! color math on the CPU, half the bytes of RGB24 and no RGB → RGBA
+//! expansion when uploading. The linear sampler scales to the window. Here the three planes go to R8 textures
 //! and a fragment shader applies the frame's matrix and range
 //! (`color::yuv_to_rgb`, the same coefficients sws uses). The picture
 //! is drawn through an egui paint callback, so the OSD still paints on

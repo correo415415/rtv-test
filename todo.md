@@ -1474,3 +1474,8 @@ And windows additionally fails to download ffmpeg [BtbN latest → 404]".
         (27,189,58) for 0x20C040 = (32,192,64)).
     [x] Real PGS test (hand-written .sup muxed into MKV).
     [x] CI: new "Feature tests" step in the linux job.
+    [x] GUI scaling on the GPU too: the decoder hands native-size YUV
+        planes (sws only for format changes / >2× downscale; plain
+        YUV420P is copied without sws), the linear sampler scales.
+        1080p30 in a 1280x720 window: decoder threads 5% → 2% CPU;
+        mean |diff| vs the sws path 3.4/255 (edges only).

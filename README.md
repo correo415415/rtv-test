@@ -110,8 +110,9 @@ look better on some content at a higher CPU cost.
   HUD with a clickable/scrubbable progress bar, hover timestamps,
   fullscreen, and auto-hiding controls, chapter ticks, thumbnail previews
   when hovering the bar, subtitles (text and bitmap) and audio/subtitle
-  track switching. The YUV→RGB conversion runs in a wgpu shader (the CPU
-  only scales; `RTV_GPU_YUV=0` goes back to the CPU path).
+  track switching. Scaling and YUV→RGB run on the GPU (wgpu shader; the
+  decoder hands over the native-size planes; `RTV_GPU_YUV=0` goes back to
+  the CPU path).
 - **Opt-in softsubs**: no subtitles are shown by default. `--sub` (no
   value) uses the container's embedded text track (MKV/MP4); `--sub
   file.srt` (or `.ass`) loads an external file. Text is drawn centered,
