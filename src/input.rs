@@ -34,6 +34,25 @@ pub enum Cmd {
     ToggleHelp,
     /// Live HLS: step the downloaded quality (+1 = lower, -1 = higher).
     CycleQuality(i32),
+    /// Playback speed one step faster (+1) / slower (-1): `]` / `[`.
+    Speed(i32),
+    /// Back to 1x (Backspace).
+    SpeedReset,
+    /// Frame step while paused: `.` forward, `,` backward.
+    FrameStep(i32),
+    /// A-B loop: set A, set B, clear (`b`).
+    AbLoop,
+    /// Save the current frame as PNG (`s`).
+    Screenshot,
+    /// Audio offset ± ms (`+`/`-`).
+    AudioOffset(i32),
+    /// Subtitle offset ± ms (`x`/`z`).
+    SubOffset(i32),
+    /// Playlist: next (+1) / previous (-1) entry (`n`/`p`, `>`/`<`).
+    Playlist(i32),
+    /// Absolute seek landing on the keyframe <= target (A-B loop
+    /// wrap, resume). Never produced by a key.
+    SeekAbs(f64),
     None,
 }
 
@@ -73,6 +92,19 @@ pub fn poll_command() -> std::io::Result<Vec<Cmd>> {
                     (KeyCode::Char('?'), _) | (KeyCode::F(1), _) => Cmd::ToggleHelp,
                     (KeyCode::Char('j'), _) => Cmd::CycleSubs(1),
                     (KeyCode::Char('J'), _) => Cmd::CycleSubs(-1),
+                    (KeyCode::Char(']'), _) => Cmd::Speed(1),
+                    (KeyCode::Char('['), _) => Cmd::Speed(-1),
+                    (KeyCode::Backspace, _) => Cmd::SpeedReset,
+                    (KeyCode::Char('.'), _) => Cmd::FrameStep(1),
+                    (KeyCode::Char(','), _) => Cmd::FrameStep(-1),
+                    (KeyCode::Char('b'), _) => Cmd::AbLoop,
+                    (KeyCode::Char('s'), _) => Cmd::Screenshot,
+                    (KeyCode::Char('+'), _) | (KeyCode::Char('='), _) => Cmd::AudioOffset(50),
+                    (KeyCode::Char('-'), _) => Cmd::AudioOffset(-50),
+                    (KeyCode::Char('x'), _) => Cmd::SubOffset(50),
+                    (KeyCode::Char('z'), _) => Cmd::SubOffset(-50),
+                    (KeyCode::Char('n'), _) | (KeyCode::Char('>'), _) => Cmd::Playlist(1),
+                    (KeyCode::Char('p'), _) | (KeyCode::Char('<'), _) => Cmd::Playlist(-1),
                     _ => Cmd::None,
                 };
                 if !matches!(cmd, Cmd::None) {

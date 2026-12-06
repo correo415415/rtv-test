@@ -37,6 +37,8 @@ const KEYS: &[(&str, bool)] = &[
     ("ytdl", false),
     ("ytdl-format", true),
     ("chat", false),
+    ("speed", true),
+    ("resume", false),
     ("verbose", false),
     #[cfg(feature = "gui")]
     ("gui", false),

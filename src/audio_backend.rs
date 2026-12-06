@@ -20,10 +20,48 @@
 //! --start`).
 
 use crossbeam_channel::{Receiver, Sender};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::clock::FfClock;
+use crate::stretch::Wsola;
+
+/// Live controls the player changes while the sink runs: volume,
+/// playback speed (time-stretch) and the audio offset. Lock-free: the
+/// sink reads them once per `fill()`.
+pub struct SinkCtl {
+    /// Volume in percent (0..=200).
+    pub volume: AtomicU8,
+    /// f32 bits of the playback speed (1.0 = normal).
+    speed_bits: AtomicU32,
+    /// Audio offset in ms: positive = audio plays LATER than the
+    /// picture. Applied to the clock (`set_pts(heard + offset)`) and
+    /// to audio seeks (`AudioHandle::seek(t - offset)`), so the sound
+    /// itself is never cut or shifted — only what the video follows.
+    offset_ms: AtomicI32,
+}
+
+impl SinkCtl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            volume: AtomicU8::new(100),
+            speed_bits: AtomicU32::new(1.0f32.to_bits()),
+            offset_ms: AtomicI32::new(0),
+        })
+    }
+    pub fn speed(&self) -> f64 {
+        f64::from(f32::from_bits(self.speed_bits.load(Ordering::Relaxed)))
+    }
+    pub fn set_speed(&self, s: f64) {
+        self.speed_bits.store((s as f32).to_bits(), Ordering::Relaxed);
+    }
+    pub fn offset(&self) -> f64 {
+        f64::from(self.offset_ms.load(Ordering::Relaxed)) / 1000.0
+    }
+    pub fn set_offset_ms(&self, ms: i32) {
+        self.offset_ms.store(ms, Ordering::Relaxed);
+    }
+}
 
 /// A block of samples with a serial + the PTS of its first sample.
 /// (Moved out of audio.rs so both backends can share it.)
@@ -88,10 +126,14 @@ pub struct SinkFeeder {
     /// the video showed up "late".
     gate: Arc<AtomicBool>,
     clock: Arc<FfClock>,
-    volume: Arc<AtomicU8>,
+    ctl: Arc<SinkCtl>,
     samples_rx: Receiver<AudioChunk>,
     out_sample_rate: u32,
     out_channels: u16,
+
+    // --- time-stretch (speed != 1.0, and while draining back to 1.0) ---
+    st: Wsola,
+    st_serial: i32,
 
     // --- state of the chunk in flight ---
     leftover: Vec<f32>,
@@ -124,7 +166,7 @@ impl SinkFeeder {
         stop: Arc<AtomicBool>,
         gate: Arc<AtomicBool>,
         clock: Arc<FfClock>,
-        volume: Arc<AtomicU8>,
+        ctl: Arc<SinkCtl>,
         samples_rx: Receiver<AudioChunk>,
         out_sample_rate: u32,
         out_channels: u16,
@@ -152,10 +194,12 @@ impl SinkFeeder {
             stop,
             gate,
             clock,
-            volume,
+            ctl,
             samples_rx,
             out_sample_rate,
             out_channels,
+            st: Wsola::new(out_sample_rate, out_channels),
+            st_serial: i32::MIN,
             leftover: Vec::new(),
             leftover_offset: 0,
             leftover_serial: 0,
@@ -169,6 +213,35 @@ impl SinkFeeder {
             dbg_origin: std::time::Instant::now(),
             dbg_count: 0,
         }
+    }
+
+    /// Pulls the next chunk from the ring into `leftover` (recycling
+    /// the spent buffer). False on underrun.
+    fn next_chunk(&mut self) -> bool {
+        let Ok(chunk) = self.samples_rx.try_recv() else {
+            return false;
+        };
+        let n_frames = chunk.samples.len() / self.out_channels as usize;
+        if let Some((exp, ser)) = self.expected_next_pts {
+            if ser == chunk.serial && (chunk.first_pts - exp).abs() > 0.5 {
+                self.rate_lim = None;
+            }
+        }
+        self.expected_next_pts = Some((
+            chunk.first_pts + n_frames as f64 / self.out_sample_rate as f64,
+            chunk.serial,
+        ));
+        // Hand the spent buffer back instead of freeing it here (see
+        // recycle_channel).
+        let spent = std::mem::replace(&mut self.leftover, chunk.samples);
+        if spent.capacity() > 0 {
+            let _ = recycle_channel().0.try_send(spent);
+        }
+        self.leftover_offset = 0;
+        self.leftover_serial = chunk.serial;
+        self.leftover_first_pts = chunk.first_pts;
+        self.samples_emitted_in_chunk = 0;
+        true
     }
 
     /// Fills `out` (interleaved f32) from the ring and updates the
@@ -198,12 +271,19 @@ impl SinkFeeder {
             out.fill(0.0);
             return false;
         }
-        let vol_pct = self.volume.load(Ordering::Relaxed) as f32 / 100.0;
+        let vol_pct = self.ctl.volume.load(Ordering::Relaxed) as f32 / 100.0;
+        let speed = self.ctl.speed().clamp(0.25, 4.0);
+        let stretch_wanted = (speed - 1.0).abs() > 1e-3;
         // The serial that's valid NOW (the single serial shared by
         // clock and pipeline). Read once up front: if a seek lands
         // mid-call, the final `set_pts` will be rejected by the
         // clock's serial guard.
         let current_serial = self.clock.current_serial();
+        let ch = self.out_channels as usize;
+        let rate = self.out_sample_rate as f64;
+        if self.st_serial != current_serial && !self.st.is_empty() {
+            self.st.reset();
+        }
 
         let mut filled = 0usize;
         // PTS of the FIRST valid sample emitted in this call, and its
@@ -219,52 +299,85 @@ impl SinkFeeder {
                 self.leftover_offset = self.leftover.len();
                 continue;
             }
-            // Chunk exhausted → fetch the next one.
-            if self.leftover_offset >= self.leftover.len() {
-                match self.samples_rx.try_recv() {
-                    Ok(chunk) => {
-                        let n_frames = chunk.samples.len() / self.out_channels as usize;
-                        if let Some((exp, ser)) = self.expected_next_pts {
-                            if ser == chunk.serial && (chunk.first_pts - exp).abs() > 0.5 {
-                                self.rate_lim = None;
-                            }
-                        }
-                        self.expected_next_pts = Some((
-                            chunk.first_pts + n_frames as f64 / self.out_sample_rate as f64,
-                            chunk.serial,
-                        ));
-                        // Hand the spent buffer back instead of freeing
-                        // it here (see recycle_channel).
-                        let spent = std::mem::replace(&mut self.leftover, chunk.samples);
-                        if spent.capacity() > 0 {
-                            let _ = recycle_channel().0.try_send(spent);
-                        }
-                        self.leftover_offset = 0;
-                        self.leftover_serial = chunk.serial;
-                        self.leftover_first_pts = chunk.first_pts;
-                        self.samples_emitted_in_chunk = 0;
+            let have_leftover = self.leftover_offset < self.leftover.len();
+            if stretch_wanted || !self.st.is_empty() {
+                // ---- Time-stretch path (or draining it back to 1.0) ----
+                if self.st.has_ready() {
+                    let (f, pts) = self.st.pop(&mut out[filled..]);
+                    first_pts_emitted.get_or_insert((pts, filled / ch));
+                    filled += f * ch;
+                    continue;
+                }
+                if !stretch_wanted {
+                    // Back to 1.0: the raw samples from the stretcher's
+                    // tail continue the output seamlessly.
+                    let (f, pts) = self.st.take_raw(&mut out[filled..]);
+                    if f > 0 {
+                        first_pts_emitted.get_or_insert((pts, filled / ch));
+                        filled += f * ch;
                     }
-                    Err(_) => {
-                        // Underrun: silence.
-                        out[filled..].fill(0.0);
-                        break;
+                    continue;
+                }
+                if self.st.step(speed) {
+                    continue;
+                }
+                if have_leftover {
+                    let pts_here = self.leftover_first_pts
+                        + self.samples_emitted_in_chunk as f64 / rate;
+                    // A gap in the timeline (or the first push after a
+                    // serial change): start the stretcher over there.
+                    if self.st_serial != self.leftover_serial
+                        || self.st.input_end_pts().is_some_and(|e| (e - pts_here).abs() > 0.02)
+                    {
+                        self.st.reset();
                     }
+                    self.st_serial = self.leftover_serial;
+                    let avail = (self.leftover.len() - self.leftover_offset) / ch;
+                    let take = avail.min(self.st.space());
+                    if take == 0 {
+                        // Can't happen (the FIFO holds a worst-case
+                        // step); never spin in the audio callback.
+                        self.st.reset();
+                        continue;
+                    }
+                    self.st.push(
+                        &self.leftover[self.leftover_offset..self.leftover_offset + take * ch],
+                        pts_here,
+                    );
+                    self.leftover_offset += take * ch;
+                    self.samples_emitted_in_chunk += take;
+                    continue;
+                }
+                if !self.next_chunk() {
+                    out[filled..].fill(0.0); // underrun: silence
+                    break;
                 }
                 continue;
             }
-            // Valid emission.
+            // ---- Direct path (1.0x) ----
+            if !have_leftover {
+                if !self.next_chunk() {
+                    out[filled..].fill(0.0); // underrun: silence
+                    break;
+                }
+                continue;
+            }
             if first_pts_emitted.is_none() {
                 let pts_here = self.leftover_first_pts
-                    + self.samples_emitted_in_chunk as f64 / self.out_sample_rate as f64;
-                first_pts_emitted = Some((pts_here, filled / self.out_channels as usize));
+                    + self.samples_emitted_in_chunk as f64 / rate;
+                first_pts_emitted = Some((pts_here, filled / ch));
             }
             let take = (out.len() - filled).min(self.leftover.len() - self.leftover_offset);
-            for i in 0..take {
-                out[filled + i] = self.leftover[self.leftover_offset + i] * vol_pct;
-            }
+            out[filled..filled + take]
+                .copy_from_slice(&self.leftover[self.leftover_offset..self.leftover_offset + take]);
             filled += take;
             self.leftover_offset += take;
-            self.samples_emitted_in_chunk += take / self.out_channels as usize;
+            self.samples_emitted_in_chunk += take / ch;
+        }
+        if vol_pct != 1.0 {
+            for s in out[..filled].iter_mut() {
+                *s *= vol_pct;
+            }
         }
 
         // ---- Update audclk with LATENCY COMPENSATION ----
@@ -289,7 +402,8 @@ impl SinkFeeder {
         }
         let delay_secs = self.latency_ema;
         let offset_secs = frame_offset as f64 / self.out_sample_rate as f64;
-        let mut pts_being_heard = (pts_first - offset_secs - delay_secs).max(0.0);
+        // Output samples map to `speed` media seconds per second.
+        let mut pts_being_heard = (pts_first - (offset_secs + delay_secs) * speed).max(0.0);
         // ---- Rate limiter: the "being heard" PTS can't advance
         // faster than wall time (×1.02). On connect, Pulse swallows
         // ~0.4 s AT ONCE for its prebuffer while reporting delay=0;
@@ -304,13 +418,16 @@ impl SinkFeeder {
         if let Some((prev_pts, prev_wall)) = self.rate_lim {
             let raw_dt = now_i.duration_since(prev_wall).as_secs_f64();
             let dt = if raw_dt > 0.25 { 0.0 } else { raw_dt };
-            let cap = prev_pts + dt * 1.02;
+            let cap = prev_pts + dt * 1.02 * speed;
             if pts_being_heard > cap {
                 pts_being_heard = cap;
             }
         }
         self.rate_lim = Some((pts_being_heard, now_i));
-        self.clock.set_pts(pts_being_heard, current_serial);
+        // Audio offset: the clock (what the video follows) runs ahead
+        // of the sound by `offset`; the limiter state stays in sound
+        // time so a change applies at once instead of at 2 %/s.
+        self.clock.set_pts(pts_being_heard + self.ctl.offset(), current_serial);
         if let Some(log) = self.dbg_log.as_ref() {
             self.dbg_count += 1;
             let _ = log.try_send(DbgRec {
@@ -342,12 +459,12 @@ impl SinkFeeder {
 // Termux: `pkg install pulseaudio && pulseaudio --start` and it works.
 #[cfg(feature = "pulse")]
 pub mod pulse {
-    use super::{AudioChunk, SinkFeeder};
+    use super::{AudioChunk, SinkCtl, SinkFeeder};
     use crate::clock::FfClock;
     use anyhow::{anyhow, Result};
     use crossbeam_channel::Receiver;
     use std::ffi::{c_char, c_int, c_void, CString};
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -488,7 +605,7 @@ pub mod pulse {
             stop: Arc<AtomicBool>,
             gate: Arc<AtomicBool>,
             clock: Arc<FfClock>,
-            volume: Arc<AtomicU8>,
+            ctl: Arc<SinkCtl>,
             samples_rx: Receiver<AudioChunk>,
         ) -> PulseRuntime {
             let rate = self.sample_rate;
@@ -502,7 +619,7 @@ pub mod pulse {
                         stop_thread.clone(),
                         gate,
                         clock,
-                        volume,
+                        ctl,
                         samples_rx,
                         rate,
                         ch,

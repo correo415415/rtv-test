@@ -4,8 +4,8 @@
 //!
 //! We probe once when the file is opened (header demux only, nothing
 //! gets decoded). For subtitles only text tracks are listed (SRT/ASS/
-//! mov_text/WebVTT…); bitmap ones (PGS/dvdsub) can't be rendered as
-//! text in a terminal.
+//! mov_text/WebVTT…) and bitmap ones (PGS/dvdsub/dvbsub, blended into
+//! the picture).
 
 use ffmpeg_the_third as ffmpeg;
 use ffmpeg::media::Type;
@@ -52,6 +52,12 @@ pub fn is_text_sub_codec(id: ffmpeg::codec::Id) -> bool {
     )
 }
 
+/// Is this a bitmap subtitle codec (blended into the picture)?
+pub fn is_bitmap_sub_codec(id: ffmpeg::codec::Id) -> bool {
+    use ffmpeg::codec::Id;
+    matches!(id, Id::HDMV_PGS_SUBTITLE | Id::DVD_SUBTITLE | Id::DVB_SUBTITLE | Id::XSUB)
+}
+
 /// List (audio tracks, text subtitle tracks) from the container, in
 /// order of appearance.
 pub fn probe(path: &Path) -> (Vec<TrackInfo>, Vec<TrackInfo>) {
@@ -66,7 +72,7 @@ pub fn probe(path: &Path) -> (Vec<TrackInfo>, Vec<TrackInfo>) {
         if medium != Type::Audio && medium != Type::Subtitle {
             continue;
         }
-        if medium == Type::Subtitle && !is_text_sub_codec(params.id()) {
+        if medium == Type::Subtitle && !is_text_sub_codec(params.id()) && !is_bitmap_sub_codec(params.id()) {
             continue;
         }
         let md = stream.metadata();

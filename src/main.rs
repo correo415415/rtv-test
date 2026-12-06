@@ -29,7 +29,9 @@ mod playback;
 mod player;
 mod renderer;
 mod rotation;
+mod snapshot;
 mod source;
+mod stretch;
 mod subs;
 mod terminfo;
 mod tracks;
@@ -42,9 +44,22 @@ use std::path::PathBuf;
 #[derive(Parser, Debug)]
 #[command(name = "rtv", version, about = "Terminal video player (Rust)")]
 struct Cli {
-    /// Video file, direct http/https URL, or a video site page
-    /// (YouTube, Twitch, Vimeo…; needs yt-dlp installed).
-    path: String,
+    /// Video file, folder, direct http/https URL, or a video site page
+    /// (YouTube, Twitch, Vimeo…; needs yt-dlp installed). Several
+    /// inputs, a folder or a YouTube playlist page make a playlist
+    /// (`n`/`p` to move).
+    #[arg(required = true, num_args = 1..)]
+    paths: Vec<String>,
+
+    /// Initial playback speed (0.5..=2.0); `[`/`]` change it while
+    /// playing. Audio is time-stretched (same pitch).
+    #[arg(long, default_value_t = 1.0)]
+    speed: f64,
+
+    /// Continue where you left off: the position is saved on quit and
+    /// restored next time (VOD only).
+    #[arg(long)]
+    resume: bool,
 
     /// Don't play: show information about the file (format, duration,
     /// quality, audio/subtitle tracks, chapters…).
@@ -206,158 +221,104 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+    if !(0.5..=2.0).contains(&cli.speed) {
+        eprintln!("error: --speed must be between 0.5 and 2.0");
+        std::process::exit(2);
+    }
 
-    // Resolve the input BEFORE silencing stderr: yt-dlp can take a
-    // while and fail, and its errors must be visible. For local paths
-    // and direct URLs this runs nothing (it just classifies the
-    // argument).
-    let mut src = match source::resolve(&cli.path, cli.ytdl, &cli.ytdl_format) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            std::process::exit(1);
-        }
+    // Playlist: several arguments, folders and YouTube playlist pages
+    // expand into entries (resolved one at a time, when their turn
+    // comes). A single plain argument behaves exactly as before.
+    let (entries, warns) = source::expand_inputs(&cli.paths);
+    for w in &warns {
+        eprintln!("{w}");
+    }
+    if entries.is_empty() {
+        eprintln!("error: nothing to play");
+        std::process::exit(1);
+    }
+
+    let mut prep = Prep {
+        cli,
+        hw_pref,
+        audio_backend,
+        entries,
+        dvr_used: false,
+        silenced: false,
+        saved_stderr: None,
+        ff_ready: false,
+        errors: Vec::new(),
     };
-    // --audio-file wins over yt-dlp's separate audio stream.
-    if let Some(af) = &cli.audio_file {
-        src.audio = Some(PathBuf::from(af));
-    }
-    // HLS: if the URL (direct, or the one yt-dlp returned — Twitch
-    // hands out the live master .m3u8) is a MASTER playlist, picking
-    // ONE variant now keeps the demuxer from starting to download
-    // every quality at once. Also done BEFORE silencing stderr: its
-    // notices (live HLS, chosen variant) must be visible.
-    if let Some(variant) = hls::pick_variant(&src.video) {
-        src.video = variant;
-    }
-    // LIVE HLS → local DVR (hlsdvr.rs): fragments are downloaded ahead
-    // of playback (zero network jitter while playing), a growing EVENT
-    // playlist (seek across everything received so far) and continuous
-    // prefetch if you fall behind the live edge. RTV_NO_DVR=1 turns it
-    // off.
-    if std::env::var_os("RTV_NO_DVR").is_none() {
-        if let Some(local) = hlsdvr::start_if_live(&src.video.to_string_lossy()) {
-            src.video = PathBuf::from(local);
+
+    // --info: inspection without playback (every entry). Exits before
+    // touching the terminal (no raw mode, no alt screen): the output is
+    // pipeable.
+    if prep.cli.info {
+        let mut failed = false;
+        for i in 0..prep.entries.len() {
+            if let Err(e) = prep.info(i) {
+                eprintln!("error: {e:#}");
+                failed = true;
+            }
         }
+        std::process::exit(i32::from(failed));
     }
 
-    // Silence libav before touching anything else; there are three
-    // layers of logging to shut down.
-    // With --info stderr is NOT redirected: the process doesn't draw on
-    // the terminal, and the user must SEE "couldn't open ..." if it
-    // fails (only libav's internal logs are muted).
-    // A copy of the ORIGINAL stderr, saved before silencing it: if
-    // playback fails (e.g. the CDN URL yt-dlp returned gives 403 or has
-    // expired by open time), the error must be VISIBLE. Without this,
-    // player::run's Err was printed to a stderr already redirected to
-    // /dev/null, so rtv "didn't work with some videos and didn't even
-    // show an error".
-    // (Before silencing stderr, so the warning is visible.)
-    let chat_channel = if cli.chat {
-        let ch = twitch::channel_from_url(&cli.path);
-        if ch.is_none() {
-            eprintln!("rtv: --chat only works with live Twitch channels (twitch.tv/<channel>); ignoring");
-        }
-        ch
-    } else {
-        None
-    };
-    let mut saved_stderr: Option<stderr_gate::Saved> = None;
-    if !cli.verbose {
-        ffmpeg_the_third::util::log::set_level(ffmpeg_the_third::util::log::Level::Quiet);
-        unsafe {
-            ffmpeg_the_third::sys::av_log_set_level(ffmpeg_the_third::sys::AV_LOG_QUIET);
-            ffmpeg_the_third::sys::av_log_set_callback(None);
-        }
-        if !cli.info {
-            saved_stderr = stderr_gate::silence();
-        }
-    }
+    let single = prep.entries.len() == 1;
+    let verbose = prep.cli.verbose;
 
-    ffmpeg_the_third::init()?;
-
-    // --info: inspection without playback. Exits before touching the
-    // terminal (no raw mode, no alt screen): the output is pipeable.
-    if cli.info {
-        // For URLs the useful "name" is yt-dlp's title or the original
-        // URL the user typed (not the mile-long CDN URL).
-        let display = if source::is_url(&cli.path) {
-            Some(src.title.as_deref().unwrap_or(cli.path.as_str()))
-        } else {
-            None
+    // --gui (the `gui` feature): an mpv-style window using the SAME
+    // pipeline (decoder + audio + clocks). Terminal mode — the heart of
+    // rtv — remains the default path and doesn't change at all. The
+    // window lives for the whole playlist (winit allows one event loop
+    // per process): it asks `prep` for the next entry itself.
+    #[cfg(feature = "gui")]
+    if prep.cli.gui {
+        let first = match prep.config_for(0) {
+            Ok(c) => c,
+            Err(e) => prep.fail(&e, 0),
         };
-        if let Err(e) = info::print_info(&src.video, src.audio.as_deref(), display) {
+        let result = gui::run(first, Box::new(move |idx| prep.config_for(idx).ok()));
+        if let Err(e) = result {
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }
         return Ok(());
     }
 
-    if cli.verbose {
-        eprintln!("available hwaccels: {:?}", hwdec::available_types());
-    }
-
-    // --sub semantics:
-    //   * absent           → NO subtitles (SubMode::Off)
-    //   * `--sub` (empty)  → the container's embedded track
-    //   * `--sub file`     → external .srt/.ass file
-    // `--no-subs` forces Off in every case (compatibility).
-    // `--sid/--slang` imply embedded subtitles ON even without `--sub`
-    // (it would be absurd to ask for a track and never see it).
-    let sub_mode = if cli.no_subs {
-        player::SubMode::Off
-    } else {
-        match cli.sub.as_deref() {
-            None => {
-                if cli.sid.is_some() || cli.slang.is_some() {
-                    player::SubMode::Embedded
-                } else {
-                    player::SubMode::Off
-                }
+    let mut idx = 0usize;
+    let mut forward = true;
+    loop {
+        let result = prep.config_for(idx).and_then(player::run);
+        let next = match result {
+            Ok(player::Outcome::Quit) => None,
+            Ok(player::Outcome::Prev) => {
+                forward = false;
+                idx.checked_sub(1)
             }
-            Some("") => player::SubMode::Embedded,
-            Some(p) => player::SubMode::File(PathBuf::from(p)),
+            Ok(_) => {
+                forward = true;
+                Some(idx + 1)
+            }
+            Err(e) if single => prep.fail(&e, idx),
+            Err(e) => {
+                let name = prep.entries[idx].clone();
+                prep.errors.push(format!("{name}: {e:#}"));
+                if forward { Some(idx + 1) } else { idx.checked_sub(1) }
+            }
+        };
+        match next {
+            Some(n) if n < prep.entries.len() => idx = n,
+            _ => break,
         }
-    };
-
-    let player_cfg = player::Config {
-        path: src.video,
-        audio_path: src.audio,
-        forced_backend: cli.backend,
-        scale: cli.scale.clamp(0.1, 1.0),
-        loop_video: cli.loop_video,
-        show_stats: cli.stats,
-        no_audio: cli.no_audio,
-        audio_backend,
-        hw_pref,
-        sub_mode,
-        aid: cli.aid,
-        alang: cli.alang,
-        sid: cli.sid,
-        slang: cli.slang,
-        chat: chat_channel,
-    };
-
-    // --gui (the `gui` feature): an mpv-style window using the SAME
-    // pipeline (decoder + audio + clocks). Terminal mode — the heart of
-    // rtv — remains the default path and doesn't change at all.
-    #[cfg(feature = "gui")]
-    let result = if cli.gui {
-        // GUI mode doesn't use the terminal: keep stderr usable so
-        // window errors are visible, and do NOT touch raw mode.
-        gui::run(player_cfg)
-    } else {
-        player::run(player_cfg)
-    };
-    #[cfg(not(feature = "gui"))]
-    let result = player::run(player_cfg);
+    }
 
     // With --verbose: dump the hwaccel diagnostics ON EXIT, once the
     // terminal has been restored. Live eprintln calls happen INSIDE the
     // alternate screen (the decoder opens after we enter it): the video
     // covers them and leaving the alt screen throws them away — which
     // is why "--verbose only ever printed the available-hwaccels line".
-    if cli.verbose {
+    if verbose {
         let diags = hwdec::take_diagnostics();
         if diags.is_empty() {
             eprintln!("hwdec: no activity (--hwdec none?)");
@@ -367,17 +328,201 @@ fn main() -> Result<()> {
             }
         }
     }
+    if !prep.errors.is_empty() {
+        if let Some(s) = prep.saved_stderr.take() {
+            s.restore();
+        }
+        for e in &prep.errors {
+            eprintln!("error: {e}");
+        }
+    }
+    Ok(())
+}
 
-    // If playback failed, RESTORE the original stderr before printing
-    // the error: with stderr pointed at /dev/null, anyhow's `Err` died
-    // silently and "rtv didn't work with some videos and didn't even
-    // show an error" (typically: an expired/403 yt-dlp CDN URL).
-    if let Err(e) = result {
-        if let Some(s) = saved_stderr.take() {
+/// Per-entry preparation shared by the terminal playlist loop and the
+/// GUI (which asks for entries itself): input resolution (yt-dlp,
+/// Twitch, HLS variant, DVR), stderr silencing, subtitle mode and the
+/// player Config.
+struct Prep {
+    cli: Cli,
+    hw_pref: hwdec::HwPref,
+    audio_backend: audio::BackendPref,
+    entries: Vec<String>,
+    /// The local DVR keeps global state: only ONE live entry per run
+    /// gets it (later live entries play straight from the network).
+    dvr_used: bool,
+    silenced: bool,
+    saved_stderr: Option<stderr_gate::Saved>,
+    ff_ready: bool,
+    /// Entries that failed (playlist mode), reported at the end.
+    errors: Vec<String>,
+}
+
+impl Prep {
+    /// Resolves entry `idx` into a playable source.
+    fn resolve(&mut self, idx: usize) -> Result<source::MediaSource> {
+        let arg = self.entries.get(idx).ok_or_else(|| anyhow::anyhow!("no entry {idx}"))?.clone();
+        // Resolve the input (the first time BEFORE silencing stderr:
+        // yt-dlp can take a while and fail, and its errors must be
+        // visible). For local paths and direct URLs this runs nothing.
+        let mut src = source::resolve(&arg, self.cli.ytdl, &self.cli.ytdl_format)?;
+        // --audio-file wins over yt-dlp's separate audio stream.
+        if let Some(af) = &self.cli.audio_file {
+            src.audio = Some(PathBuf::from(af));
+        }
+        // HLS: if the URL (direct, or the one yt-dlp returned — Twitch
+        // hands out the live master .m3u8) is a MASTER playlist, picking
+        // ONE variant now keeps the demuxer from starting to download
+        // every quality at once.
+        if let Some(variant) = hls::pick_variant(&src.video) {
+            src.video = variant;
+        }
+        // LIVE HLS → local DVR (hlsdvr.rs): fragments are downloaded
+        // ahead of playback (zero network jitter while playing), a
+        // growing EVENT playlist (seek across everything received so
+        // far) and continuous prefetch if you fall behind the live
+        // edge. RTV_NO_DVR=1 turns it off.
+        if std::env::var_os("RTV_NO_DVR").is_none() && !self.dvr_used {
+            if let Some(local) = hlsdvr::start_if_live(&src.video.to_string_lossy()) {
+                src.video = PathBuf::from(local);
+                self.dvr_used = true;
+            }
+        }
+        Ok(src)
+    }
+
+    /// Silence libav (three layers of logging) and, unless `keep_stderr`,
+    /// stderr itself — once. A copy of the ORIGINAL stderr is kept: if
+    /// playback fails (e.g. the CDN URL yt-dlp returned gives 403 or
+    /// has expired by open time), the error must be VISIBLE.
+    fn silence(&mut self, keep_stderr: bool) -> Result<()> {
+        if !self.silenced && !self.cli.verbose {
+            ffmpeg_the_third::util::log::set_level(ffmpeg_the_third::util::log::Level::Quiet);
+            unsafe {
+                ffmpeg_the_third::sys::av_log_set_level(ffmpeg_the_third::sys::AV_LOG_QUIET);
+                ffmpeg_the_third::sys::av_log_set_callback(None);
+            }
+            if !keep_stderr {
+                self.saved_stderr = stderr_gate::silence();
+            }
+        }
+        self.silenced = true;
+        if !self.ff_ready {
+            ffmpeg_the_third::init()?;
+            self.ff_ready = true;
+            if self.cli.verbose {
+                eprintln!("available hwaccels: {:?}", hwdec::available_types());
+            }
+        }
+        Ok(())
+    }
+
+    /// `--info` for entry `idx` (stderr stays visible).
+    fn info(&mut self, idx: usize) -> Result<()> {
+        let src = self.resolve(idx)?;
+        self.silence(true)?;
+        let arg = &self.entries[idx];
+        // For URLs the useful "name" is yt-dlp's title or the original
+        // URL the user typed (not the mile-long CDN URL).
+        let display = if source::is_url(arg) {
+            Some(src.title.as_deref().unwrap_or(arg.as_str()))
+        } else {
+            None
+        };
+        if self.entries.len() > 1 && idx > 0 {
+            println!();
+        }
+        info::print_info(&src.video, src.audio.as_deref(), display)
+    }
+
+    /// Player configuration for entry `idx`.
+    fn config_for(&mut self, idx: usize) -> Result<player::Config> {
+        let src = self.resolve(idx)?;
+        let arg = self.entries[idx].clone();
+        let chat = if self.cli.chat {
+            let ch = twitch::channel_from_url(&arg);
+            if ch.is_none() && !self.silenced {
+                eprintln!("rtv: --chat only works with live Twitch channels (twitch.tv/<channel>); ignoring");
+            }
+            ch
+        } else {
+            None
+        };
+        // GUI mode doesn't use the terminal: keep stderr usable so
+        // window errors are visible.
+        #[cfg(feature = "gui")]
+        let keep = self.cli.gui;
+        #[cfg(not(feature = "gui"))]
+        let keep = false;
+        self.silence(keep)?;
+
+        // --sub semantics:
+        //   * absent           → NO subtitles (SubMode::Off)
+        //   * `--sub` (empty)  → the container's embedded track (or an
+        //     external file found next to the video if it has none)
+        //   * `--sub file`     → external .srt/.ass file
+        // `--no-subs` forces Off in every case (compatibility).
+        // `--sid/--slang` imply embedded subtitles ON even without
+        // `--sub` (it would be absurd to ask for a track and never see it).
+        let cli = &self.cli;
+        let sub_mode = if cli.no_subs {
+            player::SubMode::Off
+        } else {
+            match cli.sub.as_deref() {
+                None => {
+                    if cli.sid.is_some() || cli.slang.is_some() {
+                        player::SubMode::Embedded
+                    } else {
+                        player::SubMode::Off
+                    }
+                }
+                Some("") => player::SubMode::Embedded,
+                Some(p) => player::SubMode::File(PathBuf::from(p)),
+            }
+        };
+        // External subtitles next to a local video join the `j` cycle.
+        let auto_subs = if !source::is_url(&arg) && !matches!(sub_mode, player::SubMode::File(_)) {
+            subs::find_external(std::path::Path::new(&arg))
+        } else {
+            Vec::new()
+        };
+        let n = self.entries.len();
+        Ok(player::Config {
+            path: src.video,
+            audio_path: src.audio,
+            forced_backend: cli.backend.clone(),
+            scale: cli.scale.clamp(0.1, 1.0),
+            loop_video: cli.loop_video,
+            show_stats: cli.stats,
+            no_audio: cli.no_audio,
+            audio_backend: self.audio_backend,
+            hw_pref: self.hw_pref,
+            sub_mode,
+            aid: cli.aid,
+            alang: cli.alang.clone(),
+            sid: cli.sid,
+            slang: cli.slang.clone(),
+            chat,
+            speed: cli.speed,
+            resume_key: cli.resume.then(|| playback::resume::key_for(&arg)),
+            auto_subs,
+            playlist: (n > 1).then_some((idx, n)),
+            media_name: snapshot::name_for(&arg),
+        })
+    }
+
+    /// Single-entry failure: restore stderr, explain, exit 1.
+    fn fail(&mut self, e: &anyhow::Error, idx: usize) -> ! {
+        // If playback failed, RESTORE the original stderr before
+        // printing the error: with stderr pointed at /dev/null,
+        // anyhow's `Err` died silently and "rtv didn't work with some
+        // videos and didn't even show an error" (typically: an
+        // expired/403 yt-dlp CDN URL).
+        if let Some(s) = self.saved_stderr.take() {
             s.restore();
         }
         eprintln!("error: {e:#}");
-        if source::is_url(&cli.path) {
+        if self.ff_ready && source::is_url(&self.entries[idx]) {
             eprintln!(
                 "(network input: the stream URL may have expired or be \
                  geo-restricted; try again or use --verbose to see \
@@ -386,7 +531,6 @@ fn main() -> Result<()> {
         }
         std::process::exit(1);
     }
-    Ok(())
 }
 
 // --- stderr silencing (safety net for logs that slip through) ---

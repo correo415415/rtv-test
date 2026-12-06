@@ -6,7 +6,8 @@ DIRECTOS
 1. [HECHO] Descarga de fragmentos en streaming (LL-HLS / prefetch de Twitch): servir cada
    fragmento al demuxer mientras se recibe, en vez de bajarlo entero (2 s). Es lo
    unico que puede igualar la latencia de la web (~1-2 s menos).
-2. [PENDIENTE: necesita time-stretch, va con la 12] Catch-up acelerando (1.05x con audio sin cambio de tono) en vez de saltar.
+2. [HECHO] Catch-up acelerando (1.05x con audio sin cambio de tono) en vez de saltar; solo salta con
+   retrasos grandes (>= 6 s). Medido en el origen falso: pendiente 1.054, |avdiff| p95 1.6 ms.
 3. [HECHO] Descargas paralelas en el DVR: un fragmento lento no debe retrasar el siguiente
    ni el refresco de la playlist.
 4. [HECHO] Cambio de calidad en caliente (tecla) y bajada automatica si el colchon cae.
@@ -23,13 +24,13 @@ RENDIMIENTO
 
 REPRODUCCION
 ------------
-12. Velocidad de reproduccion ([ / ], 0.5x-2x) con time-stretch del audio.
-13. Paso frame a frame en pausa (. / ,).
-14. Bucle A-B y reanudar donde lo dejaste.
-15. Listas de reproduccion (varios ficheros, carpeta, playlist de YouTube).
-16. Captura del frame actual a PNG.
-17. Subtitulos de imagen (PGS/DVD) y autodeteccion de subtitulos externos.
-18. Ajuste de desfase de audio/subtitulos en caliente (+-50 ms).
+12. [HECHO] Velocidad de reproduccion ([ / ], 0.5x-2x) con time-stretch del audio (WSOLA, stretch.rs).
+13. [HECHO] Paso frame a frame en pausa (. / ,).
+14. [HECHO] Bucle A-B (b) y reanudar donde lo dejaste (--resume).
+15. [HECHO] Listas de reproduccion (varios ficheros, carpeta, playlist de YouTube; n / p).
+16. [HECHO] Captura del frame actual a PNG (s, resolucion nativa).
+17. [HECHO, solo terminal] Subtitulos de imagen (PGS/DVD) y autodeteccion de subtitulos externos.
+18. [HECHO; subs solo terminal] Ajuste de desfase de audio/subtitulos en caliente (+-50 ms; - + / z x).
 
 TERMINAL
 --------
@@ -51,11 +52,11 @@ CALIDAD DEL PROYECTO
     seek en cada discontinuidad y aterrizaba en otro sitio (congelado de 7.5 s al volver del
     anuncio); (b) un seek con un anuncio en la ventana DVR aterrizaba el audio DENTRO del
     anuncio (hls::LandingFilter).
-23. [HECHO en rama ffmpeg-8.1, pendiente de CI] Migrar a FFmpeg 8.x (ffmpeg-the-third 6.0). Probado en una copia:
+23. [HECHO, CI 7/7 en verde y fusionado en main] Migrar a FFmpeg 8.x (ffmpeg-the-third 6.0). Probado en una copia:
     compila con un unico cambio (subtitle::Rect -> RectRef::kind()/text()/ass()), 61/61 tests
     unitarios y 15/15 de integracion OK contra FFmpeg 8.1.4, y el directo de Twitch por https
     funciona (TLS con verificacion de certificado activada por defecto en 8.0).
 24. [HECHO] ci/ y scripts/ traducidos al ingles; clippy a 0 avisos (default, gui, pulse/Termux,
     tests).
 
-Prioridad sugerida: 1, 7 y 12+2.
+Pendiente: 11 (GPU en la GUI) y subtitulos en la GUI.

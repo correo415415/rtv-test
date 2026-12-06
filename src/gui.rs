@@ -90,6 +90,25 @@ struct PlayerCore {
     /// Last frame shown (the window re-blits it on every redraw,
     /// e.g. after a resize or when painting the OSD over it).
     current: Option<RgbFrame>,
+
+    // --- Playback controls (same meaning as in player.rs) ---
+    /// Speed the user picked / speed in effect (they differ while the
+    /// live catch-up plays at 1.05x).
+    user_speed: f64,
+    applied_speed: f64,
+    /// Last catch-up step said "boost" (1.05x over the user's 1x).
+    catch_boost: bool,
+    ab: playback::AbLoop,
+    audio_offset_ms: i32,
+    /// Frame-stepped while paused: re-land the audio on resume.
+    step_realign: bool,
+    snapshot_rx: Option<crossbeam_channel::Receiver<Result<std::path::PathBuf, String>>>,
+    media: std::path::PathBuf,
+    media_name: String,
+    resume_key: Option<String>,
+    /// Messages for the OSD raised inside `step()` (the app drains
+    /// them into its flash pill).
+    notes: Vec<String>,
 }
 
 impl PlayerCore {
@@ -135,7 +154,122 @@ impl PlayerCore {
             fallback_frame_dur,
             max_frame_dur,
             current: None,
-        })
+            user_speed: cfg.speed.clamp(0.5, 2.0),
+            applied_speed: 1.0,
+            catch_boost: false,
+            ab: playback::AbLoop::default(),
+            audio_offset_ms: 0,
+            step_realign: false,
+            snapshot_rx: None,
+            media: cfg.path.clone(),
+            media_name: cfg.media_name.clone(),
+            resume_key: cfg.resume_key.clone(),
+            notes: Vec::new(),
+        }
+        .started())
+    }
+
+    /// Initial speed and --resume (after the pipeline is open).
+    fn started(mut self) -> Self {
+        self.refresh_speed();
+        if let (Some(key), false) = (self.resume_key.as_deref(), self.is_live) {
+            if let Some(p) = playback::resume::load(key).filter(|p| *p < self.dec.duration - 5.0) {
+                self.seek_impl(p, true);
+                self.notes.push(format!("Resuming at {}", fmt_time(p)));
+            }
+        }
+        self
+    }
+
+    /// Applies the speed in effect: the user's, or the catch-up's
+    /// 1.05x while it boosts.
+    fn refresh_speed(&mut self) {
+        let want = if self.catch_boost { playback::CATCHUP_SPEED } else { self.user_speed };
+        if (want - self.applied_speed).abs() > 1e-6 {
+            playback::apply_speed(&self.master, &self.audio, want);
+            self.applied_speed = want;
+        }
+    }
+
+    fn change_speed(&mut self, dir: i32) {
+        self.user_speed = if dir == 0 { 1.0 } else { playback::next_speed(self.user_speed, dir) };
+        // A user change wins over the catch-up until its next poll.
+        self.catch_boost = false;
+        self.refresh_speed();
+    }
+
+    /// `.` / `,`: pause and show the next / previous frame.
+    fn frame_step(&mut self, dir: i32) {
+        if !self.master.is_paused() {
+            self.master.pause();
+            if let Some(a) = self.audio.as_ref() {
+                a.pause_stream();
+            }
+            self.catchup.on_pause();
+        }
+        if dir < 0 {
+            // Exact re-decode landing on the frame BEFORE the one on
+            // screen (see player.rs).
+            let (min_t, _) = self.seek_window();
+            let target = (self.last_shown_pts - 1.5 * self.fallback_frame_dur).max(min_t);
+            if target < self.last_shown_pts - 1e-3 {
+                self.dec.refine_at(target);
+                self.pending = None;
+            }
+        }
+        self.show_one_frame_paused = true;
+        self.step_realign = true;
+    }
+
+    fn set_audio_offset(&mut self, delta_ms: i32) -> String {
+        match self.audio.as_ref() {
+            Some(a) => {
+                self.audio_offset_ms = (self.audio_offset_ms + delta_ms).clamp(-10_000, 10_000);
+                a.set_offset_ms(self.audio_offset_ms);
+                format!("Audio offset: {:+} ms", self.audio_offset_ms)
+            }
+            None => "Audio offset: no audio".to_string(),
+        }
+    }
+
+    fn screenshot(&mut self) -> String {
+        if self.snapshot_rx.is_some() {
+            return "Screenshot: still saving the previous one…".to_string();
+        }
+        self.snapshot_rx = Some(crate::snapshot::spawn(
+            self.media.clone(),
+            self.last_shown_pts,
+            self.media_name.clone(),
+            self.is_live,
+        ));
+        "Screenshot…".to_string()
+    }
+
+    /// --resume bookkeeping when leaving this entry (`finished` = EOF).
+    fn save_resume(&self, finished: bool) {
+        if let (Some(key), false) = (self.resume_key.as_deref(), self.is_live) {
+            let pos = if finished {
+                None
+            } else {
+                playback::resume::worth_saving(self.last_shown_pts, self.dec.duration)
+            };
+            playback::resume::store(key, pos);
+        }
+    }
+
+    /// Extra OSD tags: speed and A-B loop.
+    fn status_tags(&self) -> String {
+        let mut e = String::new();
+        if (self.applied_speed - 1.0).abs() > 1e-6 {
+            e.push_str(&format!("⏩{}", playback::speed_label(self.applied_speed)));
+        }
+        if let Some(t) = self.ab.tag() {
+            if !e.is_empty() {
+                e.push(' ');
+            }
+            e.push_str(t);
+        }
+        e
     }
 
     fn open_gate(&mut self) {
@@ -163,6 +297,19 @@ impl PlayerCore {
                 a.play_stream();
             }
             self.frame_timer = wall_now_f64();
+            if self.step_realign {
+                // Frame-stepped: re-land the audio at the frame on
+                // screen, like a seek landing (see player.rs).
+                self.step_realign = false;
+                self.master.set(self.last_shown_pts);
+                if let Some(a) = self.audio.as_ref() {
+                    a.seek(self.last_shown_pts);
+                }
+                if self.using_audio {
+                    self.held_frame_serial = Some(self.dec.current_serial());
+                    self.hold_started = Some(Instant::now());
+                }
+            }
         } else {
             self.master.pause();
             if let Some(a) = self.audio.as_ref() {
@@ -186,6 +333,12 @@ impl PlayerCore {
     /// master.set → dec.seek_dir; audio lands with the first
     /// post-seek frame (pending_audio_landing).
     fn seek_to(&mut self, target: f64) {
+        self.seek_impl(target, false);
+    }
+
+    /// `keyframe_before`: land on the keyframe <= target (resume, A-B
+    /// wrap) instead of the forward landing for targets ahead.
+    fn seek_impl(&mut self, target: f64, keyframe_before: bool) {
         let (min_t, max_t) = self.seek_window();
         if self.is_live && max_t - min_t < 1.0 {
             return; // live stream with no window yet
@@ -197,7 +350,8 @@ impl PlayerCore {
         }
         self.catchup.on_seek(now, target, max_t);
         self.master.set(target);
-        self.dec.seek_dir(target, !now.is_finite() || target > now);
+        self.dec.seek_dir(target, !keyframe_before && (!now.is_finite() || target > now));
+        self.step_realign = false;
         self.pending = None;
         self.pending_audio_landing = self.using_audio;
         self.pending_video_landing = true;
@@ -254,14 +408,39 @@ impl PlayerCore {
             && !self.pending_video_landing
             && !self.pending_audio_landing
             && (!self.using_audio || self.master.master_anchored());
-        if let Some(t) = self.catchup.poll(self.master.now(), ready) {
+        let catch = self.catchup.poll(self.master.now(), ready, self.user_speed);
+        if let Some(t) = catch.jump {
             self.seek_to(t);
         }
+        if catch.user_speed_reset {
+            self.user_speed = 1.0;
+            self.notes.push("Speed: 1x (live edge reached)".to_string());
+        }
+        self.catch_boost = (catch.speed - self.user_speed).abs() > 1e-6
+            && (catch.speed - playback::CATCHUP_SPEED).abs() < 1e-6;
+        self.refresh_speed();
+        // A-B loop: past B → back to A.
+        if let Some(a) = self.ab.wrap(self.master.now()).filter(|_| ready) {
+            self.seek_impl(a, true);
+        }
+        if let Some(rx) = self.snapshot_rx.as_ref() {
+            if let Ok(r) = rx.try_recv() {
+                self.notes.push(match r {
+                    Ok(p) => format!("Screenshot: {}", p.display()),
+                    Err(e) => format!("Screenshot failed: {e}"),
+                });
+                self.snapshot_rx = None;
+            }
+        }
 
-        // Paused: only pull ONE frame if a seek is pending a repaint.
+        // Paused: only pull ONE frame if a seek/frame step is pending.
         if self.master.is_paused() {
             if self.show_one_frame_paused {
-                if let Ok(frame) = self.dec.rx.recv_timeout(Duration::from_millis(100)) {
+                let got = match self.pending.take() {
+                    Some(f) => Ok(f),
+                    None => self.dec.rx.recv_timeout(Duration::from_millis(100)),
+                };
+                if let Ok(frame) = got {
                     if frame.serial == self.dec.current_serial() {
                         if self.pending_audio_landing {
                             self.master.retarget(frame.pts);
@@ -269,6 +448,9 @@ impl PlayerCore {
                                 a.seek(frame.pts);
                             }
                             self.pending_audio_landing = false;
+                        }
+                        if self.step_realign {
+                            self.master.retarget(frame.pts);
                         }
                         self.last_shown_pts = frame.pts;
                         self.show_one_frame_paused = false;
@@ -507,6 +689,14 @@ struct Actions {
     /// Proportional seek from a click/drag on the bar.
     seek_frac: Option<f64>,
     touched: bool,
+    /// [ / ] (±1), Backspace (0 = reset).
+    speed: Option<i32>,
+    frame_step: i32,
+    ab_loop: bool,
+    screenshot: bool,
+    audio_offset: i32,
+    /// n / p: next / previous playlist entry.
+    playlist: i32,
 }
 
 struct RtvApp {
@@ -530,9 +720,65 @@ struct RtvApp {
     chat: Option<crate::chat::Chat>,
     chat_visible: bool,
     help_visible: bool,
+    /// Playlist position (index, count) and the source of the next
+    /// entries (main.rs resolves them on demand).
+    playlist: Option<(usize, usize)>,
+    next_entry: EntrySource,
+    /// Close already requested (resume saved once).
+    closing: bool,
 }
 
+/// Resolves playlist entry `idx` into a Config (None = unplayable).
+pub type EntrySource = Box<dyn FnMut(usize) -> Option<Config>>;
+
 impl RtvApp {
+    /// Moves `dir` entries away from `from` (skipping unplayable ones)
+    /// and swaps the pipeline in place: winit allows a single event
+    /// loop per process, so the window stays and the core is reopened.
+    /// Returns false when there is nothing left in that direction.
+    fn switch_entry(&mut self, ctx: &egui::Context, from: usize, dir: i32) -> bool {
+        let Some((_, n)) = self.playlist else { return false };
+        let mut idx = from as i64;
+        loop {
+            idx += i64::from(dir.signum());
+            if idx < 0 || idx >= n as i64 {
+                return false;
+            }
+            let Some(cfg) = (self.next_entry)(idx as usize) else { continue };
+            // Stop the old pipeline BEFORE opening the new one (one
+            // audio device, one hwaccel decoder at a time).
+            let vol = (self.core.volume, self.core.muted);
+            let speed = self.core.user_speed;
+            self.core.audio = None;
+            match PlayerCore::open(&cfg, self.fit_w.max(64), self.fit_h.max(36)) {
+                Ok(mut core) => {
+                    core.volume = vol.0;
+                    core.muted = vol.1;
+                    core.apply_volume();
+                    core.user_speed = speed;
+                    core.refresh_speed();
+                    self.core = core;
+                }
+                Err(_) => continue,
+            }
+            self.playlist = cfg.playlist;
+            self.title_base = title_for(&cfg);
+            self.title_paused = !self.core.master.is_paused(); // force a title refresh
+            self.fit_w = 0;
+            self.fit_h = 0;
+            self.tex = None;
+            if self.chat.as_ref().map(|c| c.channel.as_str()) != cfg.chat.as_deref() {
+                self.chat = cfg.chat.as_deref().map(crate::chat::Chat::start);
+                self.chat_visible = self.chat.is_some();
+            }
+            if let Some((i, n)) = self.playlist {
+                self.flash_msg(format!("[{}/{n}] {}", i + 1, self.title_base));
+            }
+            ctx.request_repaint();
+            return true;
+        }
+    }
+
     fn osd_visible(&self) -> bool {
         self.last_activity.elapsed() < OSD_HIDE_AFTER
             || self.core.master.is_paused()
@@ -643,6 +889,30 @@ impl RtvApp {
             if i.key_pressed(Key::F) {
                 a.toggle_fullscreen = true;
             }
+            // Character keys come as Text events (layout-independent:
+            // `[`, `+`… sit on different physical keys).
+            for ev in &i.events {
+                if let egui::Event::Text(t) = ev {
+                    for c in t.chars() {
+                        match c {
+                            ']' => a.speed = Some(1),
+                            '[' => a.speed = Some(-1),
+                            '.' => a.frame_step = 1,
+                            ',' => a.frame_step = -1,
+                            'b' | 'B' => a.ab_loop = true,
+                            's' | 'S' => a.screenshot = true,
+                            '+' | '=' => a.audio_offset += 50,
+                            '-' => a.audio_offset -= 50,
+                            'n' | 'N' | '>' => a.playlist = 1,
+                            'p' | 'P' | '<' => a.playlist = -1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if i.key_pressed(Key::Backspace) {
+                a.speed = Some(0);
+            }
             if !i.keys_down.is_empty() || !i.events.is_empty() {
                 // Any key/event brings the OSD back.
                 if i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })) {
@@ -717,7 +987,9 @@ impl RtvApp {
         if a.touched {
             self.last_activity = Instant::now();
         }
-        if a.quit {
+        if a.quit && !self.closing {
+            self.closing = true;
+            self.core.save_resume(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if a.toggle_pause {
@@ -768,6 +1040,46 @@ impl RtvApp {
             };
             self.flash_msg(m);
         }
+        if let Some(d) = a.speed {
+            self.core.change_speed(d);
+            self.flash_msg(format!("Speed: {}", playback::speed_label(self.core.user_speed)));
+        }
+        if a.frame_step != 0 {
+            self.core.frame_step(a.frame_step);
+            self.last_activity = Instant::now();
+        }
+        if a.ab_loop {
+            let msg = if self.core.is_live {
+                "A-B loop: not available on live streams".to_string()
+            } else {
+                self.core.ab.press(self.core.last_shown_pts)
+            };
+            self.flash_msg(msg);
+        }
+        if a.screenshot {
+            let msg = self.core.screenshot();
+            self.flash_msg(msg);
+        }
+        if a.audio_offset != 0 {
+            let msg = self.core.set_audio_offset(a.audio_offset);
+            self.flash_msg(msg);
+        }
+        if a.playlist != 0 {
+            match self.playlist {
+                Some((i, n)) if (a.playlist > 0 && i + 1 < n) || (a.playlist < 0 && i > 0) => {
+                    self.core.save_resume(false);
+                    self.switch_entry(ctx, i, a.playlist);
+                }
+                Some(_) => {
+                    let edge = if a.playlist > 0 { "last" } else { "first" };
+                    self.flash_msg(format!("Playlist: already at the {edge} entry"));
+                }
+                None => self.flash_msg("Playlist: single file".to_string()),
+            }
+        }
+        for n in std::mem::take(&mut self.core.notes) {
+            self.flash_msg(n);
+        }
         if a.toggle_fullscreen {
             self.fullscreen = !self.fullscreen;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
@@ -811,8 +1123,16 @@ impl eframe::App for RtvApp {
         // 1) Pump the player (decodes/syncs/updates the texture).
         let wake = self.pump(ctx);
         let Some(wake) = wake else {
-            // EOF without loop — close the window cleanly.
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            // EOF without loop: next playlist entry, or close.
+            self.core.save_resume(true);
+            let from = self.playlist.map(|p| p.0);
+            if from.is_some_and(|i| self.switch_entry(ctx, i, 1)) {
+                return;
+            }
+            if !self.closing {
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             return;
         };
 
@@ -978,10 +1298,19 @@ impl eframe::App for RtvApp {
                     let tx = bar_track.left() + 26.0 * k;
                     let cur_w = g.size().x;
                     painter.galley(egui::pos2(tx, row_y + 2.0 * k), g, egui::Color32::WHITE);
+                    let mut tail = format!(" / {}", fmt_time(total));
+                    let tags = self.core.status_tags();
+                    if !tags.is_empty() {
+                        tail.push_str("   ");
+                        tail.push_str(&tags);
+                    }
+                    if let Some((i, n)) = self.playlist {
+                        tail.push_str(&format!("   [{}/{n}]", i + 1));
+                    }
                     painter.text(
                         egui::pos2(tx + cur_w, row_y + 2.0 * k),
                         egui::Align2::LEFT_TOP,
-                        format!(" / {}", fmt_time(total)),
+                        tail,
                         font(13.0),
                         egui::Color32::from_gray(150),
                     );
@@ -1059,7 +1388,18 @@ impl eframe::App for RtvApp {
                         ("PgDn / PgUp", "seek -60 / +60 s"),
                         ("↑ / ↓ / wheel", "volume"),
                         ("M", "mute"),
+                        ("[ / ]", "slower / faster (0.5x – 2x)"),
+                        ("Backspace", "normal speed"),
+                        (". / ,", "frame step forward / back"),
+                        ("- / +", "audio offset -/+ 50 ms"),
+                        ("S", "save the frame as PNG"),
                     ];
+                    if !self.core.is_live {
+                        rows.push(("B", "A-B loop: set A, set B, clear"));
+                    }
+                    if self.playlist.is_some() {
+                        rows.push(("N / P", "next / previous file"));
+                    }
                     if self.core.is_live {
                         rows.push(("L / End", "back to the live edge"));
                         rows.push(("V / Shift+V", "lower / raise quality"));
@@ -1124,14 +1464,10 @@ impl eframe::App for RtvApp {
 
 /// GUI mode entry point (`rtv --gui …`). Blocks until the user
 /// closes the window or the video ends.
-pub fn run(cfg: Config) -> Result<()> {
+pub fn run(cfg: Config, next_entry: EntrySource) -> Result<()> {
     // Open the pipeline BEFORE creating the window: the initial size
     // is the video's (capped at 1280x720).
-    let title_base = cfg
-        .path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cfg.path.to_string_lossy().into_owned());
+    let title_base = title_for(&cfg);
     let core = PlayerCore::open(&cfg, 640, 360)?;
     let (sw, sh) = core.dec.source_size;
     let (iw, ih) = fit_inside(sw.max(2), sh.max(2), 1280, 720);
@@ -1161,6 +1497,9 @@ pub fn run(cfg: Config) -> Result<()> {
         chat_visible: cfg.chat.is_some(),
         help_visible: false,
         chat: cfg.chat.as_deref().map(crate::chat::Chat::start),
+        playlist: cfg.playlist,
+        next_entry,
+        closing: false,
     };
 
     eframe::run_native("rtv", options, Box::new(move |_cc| Ok(Box::new(app)))).map_err(|e| {
@@ -1169,6 +1508,14 @@ pub fn run(cfg: Config) -> Result<()> {
              (terminal mode always works: run rtv without --gui)"
         )
     })
+}
+
+/// Window title for an entry: the file name (or the URL's last part).
+fn title_for(cfg: &Config) -> String {
+    cfg.path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cfg.path.to_string_lossy().into_owned())
 }
 
 /// The chat panel's contents: channel/status header and the messages,

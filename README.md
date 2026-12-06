@@ -117,6 +117,15 @@ look better on some content at a higher CPU cost.
   embedded track is loaded in a separate subtitle-only demux thread
   (`AVDISCARD_ALL` on every other stream) and time lookup is a binary
   search per frame. ASS `{\...}` tags and SRT HTML are stripped.
+  **Bitmap subtitles** (Blu-ray PGS, DVD, DVB) are blended into the
+  picture, and `video.srt` / `video.en.ass` next to a local video join
+  the `j` cycle automatically.
+- **Playback controls**: speed 0.5×–2× (`[` / `]`) with time-stretched
+  audio (WSOLA: same pitch, still the master clock), frame stepping
+  (`.` / `,`), A-B loop (`b`), audio/subtitle offset in 50 ms steps,
+  native-resolution PNG screenshots (`s`), `--resume` to continue where
+  you left off, and playlists (several files, a folder or a YouTube
+  playlist; `n` / `p`).
 - **Discreet HUD**: progress bar, time and volume in 1–2 lines (with
   `--stats` it adds backend, resolution, cell size, fps and drops) that
   adapt to the width. It only repaints when something changes (no flicker)
@@ -234,8 +243,12 @@ artifacts (and in releases, next to the other platforms).
 ## Usage
 
 ```
-rtv <file|URL> [options]
+rtv <file|folder|URL>... [options]
 ```
+
+Several inputs, a folder (its media files in natural order) or a
+YouTube playlist page make a **playlist**: `n` / `p` move between
+entries, and each one is resolved when its turn comes.
 
 The input can be a local file, a **direct http/https URL** (mp4, mkv, HLS
 `.m3u8`… — network protocols are built into the bundled FFmpeg, TLS
@@ -285,6 +298,8 @@ rtv movie.mkv --audio-file directors_commentary.m4a
 | `--ytdl-format <FMT>` | Format requested from yt-dlp (its `-f` syntax). Default `bv*[height<=?1080]+ba/b`: best video ≤1080p + best audio as separate streams (dual input), with fallback to muxed. `b` forces muxed (a single connection) |
 | `--audio-file <file\|URL>` | Play the AUDIO from another file/URL (dual input), like mpv's `--audio-file`. Takes priority over yt-dlp's separate audio |
 | `--chat` | Live Twitch channels (`twitch.tv/<channel>`): show the chat in a side panel (anonymous, read-only IRC; control characters are stripped so chat text can never inject escape sequences). `c` toggles it |
+| `--speed <0.5..2>` | Initial playback speed (`[` / `]` change it while playing); the audio is time-stretched, same pitch |
+| `--resume` | Continue where you left off: the position is saved on quit (VOD only; forgotten when the file is played to the end). Stored in `$XDG_STATE_HOME/rtv/resume` (`~/.local/state/rtv`; Windows `%LOCALAPPDATA%\rtv`; `RTV_STATE_DIR` overrides) |
 | `--verbose` | Keep FFmpeg logs on stderr (debugging) and list the compiled hwaccels |
 
 ### Config file
@@ -306,7 +321,7 @@ ytdl-format = "bv*[height<=?720]+ba/b"
 
 Accepted keys: `backend`, `scale`, `loop-video`, `stats`, `no-audio`,
 `audio-backend`, `hwdec`, `alang`, `slang`, `ytdl`, `ytdl-format`,
-`chat`, `verbose` (and `gui` in GUI builds). Unknown keys and bad values
+`chat`, `speed`, `resume`, `verbose` (and `gui` in GUI builds). Unknown keys and bad values
 are reported as warnings; they never stop playback.
 
 ### Backend comparison (quality / speed)
@@ -404,7 +419,14 @@ even if another H.264 on the same machine uses the GPU.
 | `←` / `→` | Seek ±5 s |
 | `↑` / `↓` | Volume ±5 (0–200 %) |
 | `a` / `#` (`A` = backwards) | Cycle the AUDIO track live, without interrupting playback (the HUD shows the track in a ~2.5 s OSD) |
-| `j` (`J` = backwards) | Cycle subtitles: off → [external `--sub`] → embedded tracks → off |
+| `j` (`J` = backwards) | Cycle subtitles: off → [external `--sub`] → subtitle files found next to the video → embedded tracks (text or bitmap) → off |
+| `[` / `]` | Speed down / up (0.5×–2×); `Backspace` = 1× |
+| `.` / `,` | Frame step forward / back (pauses; `Space` resumes in sync) |
+| `b` | A-B loop: set A, set B (loops), clear |
+| `-` / `+` | Audio offset −/+ 50 ms |
+| `z` / `x` | Subtitle offset −/+ 50 ms |
+| `s` | Save the frame on screen as PNG, at the video's native resolution (`rtv-<name>-<time>.png` in the current folder or `$RTV_SCREENSHOT_DIR`) |
+| `n` / `p` | Next / previous playlist entry |
 | `l` / `End` | Live: jump back to the live edge |
 | `v` / `V` | Live: lower / raise the quality (the DVR switches variant at the next fragment; it also steps down by itself when fragments arrive slower than real time — `RTV_ABR=0` disables that) |
 | `c` | Show / hide the Twitch chat panel (with `--chat`) |
@@ -507,9 +529,16 @@ Key pieces:
   fragments included, *streamed* to the demuxer while they arrive — and
   serves a growing playlist over loopback, which gives seeking within
   the received window, stutter-free playback, ad detection, live
-  quality switching and a real latency readout (`--stats`). A catch-up
-  jumps forward again after a stall so latency doesn't pile up
-  (measured on Twitch: ~2-3 s behind the broadcaster).
+  quality switching and a real latency readout (`--stats`). After a
+  stall the catch-up plays at 1.05× (time-stretched audio) until the
+  latency is back, and only jumps for big lags, so latency doesn't pile
+  up (measured on Twitch: ~2-3 s behind the broadcaster).
+- **`stretch.rs`** — WSOLA time-stretch for the playback speed: 40 ms
+  Hann frames, a ±15 ms similarity search, allocation-free in the audio
+  callback, bit-transparent at 1×.
+- **`snapshot.rs`** — `s`: re-decodes the frame on screen at native
+  resolution in a short-lived thread and writes a PNG (minimal encoder
+  over flate2).
 - **`chat.rs`** — Twitch chat over anonymous IRC (`--chat`).
 - **`rotation.rs`** — honours the display matrix / `rotate` tag of phone
   videos.
@@ -545,6 +574,8 @@ rtv/
 │   ├── hlsdvr.rs            # local DVR proxy for live HLS
 │   ├── twitch.rs            # native Twitch resolver
 │   ├── chat.rs              # Twitch chat (anonymous IRC)
+│   ├── stretch.rs           # WSOLA audio time-stretch (playback speed)
+│   ├── snapshot.rs          # PNG screenshots at native resolution
 │   ├── rotation.rs          # display-matrix rotation
 │   └── info.rs              # --info report
 └── tests/
@@ -555,7 +586,8 @@ rtv/
     ├── integration_hwdec.py      # --hwdec: transparent fallback and CLI
     ├── integration_backends_subs.py # real Sixel/iTerm2 + SRT/ASS/embedded subs
     ├── integration_tracks.py     # runtime audio/subs track switching + CLI
-    ├── integration_live_hls.py   # live HLS vs a fake local origin: ad break, slow fragment, origin cut, ← seek
+    ├── integration_live_hls.py   # live HLS vs a fake local origin: ad break, slow fragment, origin cut, ← seek, 1.05× catch-up
+    ├── integration_playback.py   # speed, frame step, A-B loop, screenshot, playlist, --resume
     └── stress_exit_hang.py       # clean exit under saturated decode (HEVC)
 ```
 
@@ -617,14 +649,16 @@ Done:
 - [x] Key help (`?`) and config file (`~/.config/rtv/config.toml`)
 - [x] Offline live-HLS test against a fake origin (ads, slow fragments,
       origin cuts, seeks across an ad)
+- [x] `ffmpeg-the-third` 6 + FFmpeg 8.1
+- [x] Playback speed with audio time-stretch, frame step, A-B loop,
+      `--resume`, playlists, PNG screenshots, bitmap subtitles, external
+      subtitle autodetection, audio/subtitle offset
+- [x] Live catch-up at 1.05× instead of jumping
 
 Next:
 
-- [ ] Live catch-up by speeding up (1.05×) instead of jumping — needs
-      audio time-stretch (same work as a playback-speed control)
 - [ ] GUI: scaling/YUV→RGB on the GPU
-- [ ] Migrate to `ffmpeg-the-third` 6 + FFmpeg 8.1 (compatibility already
-      checked: one API change in subtitle rects)
+- [ ] GUI: subtitles (text and bitmap)
 
 ## License
 

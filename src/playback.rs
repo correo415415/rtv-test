@@ -281,24 +281,48 @@ pub fn live_seek_is_noop(is_live: bool, now: f64, target: f64) -> bool {
 /// pushes playback further behind the edge and nothing ever won that
 /// time back: measured against #EXT-X-PROGRAM-DATE-TIME, a session
 /// started at ~3.5 s and drifted to 5-6 s (the web player keeps
-/// ~2-3 s). When the player is following live and has had at least
-/// `cushion + 1 s` downloaded ahead CONTINUOUSLY for 4 s, it jumps forward to the newest
-/// fragment start that still leaves `cushion` seconds downloaded
-/// after it (hlsdvr::live_jump_point; the landing is exact: each
-/// fragment opens with a keyframe) — instead of slowly speeding up,
-/// which would need resampling the audio.
+/// ~2-3 s).
+///
+/// Two mechanisms, both only while the player is "following live":
+///   * SMOOTH: with at least `cushion + 1 s` downloaded ahead for 2 s,
+///     play at 1.05x (audio time-stretched, same pitch — barely
+///     noticeable) until the excess drops to 0.25 s. Wins back 3 s
+///     per minute without a visible cut.
+///   * JUMP: with a large lag (≥ `cushion + 6 s` for 4 s, e.g. after a
+///     long stall) 1.05x would take minutes, so it jumps to the newest
+///     fragment start that still leaves `cushion` seconds downloaded
+///     after it (hlsdvr::live_jump_point; exact landing: each fragment
+///     opens with a keyframe). 10 s cooldown.
 ///
 /// "Following live" stops when the user seeks backward or pauses
 /// (they chose to watch behind) and resumes when they seek to the
-/// edge. `RTV_LIVE_CATCHUP=0` disables it; `RTV_LIVE_CUSHION=s` sets
-/// the cushion.
+/// edge. A user speed above 1x is reset to 1x when the buffer runs
+/// out (it would stall at the edge otherwise). `RTV_LIVE_CATCHUP=0`
+/// disables it, `=jump` keeps only the jumps (threshold 1 s, the
+/// pre-1.05x behaviour); `RTV_LIVE_CUSHION=s` sets the cushion.
 pub struct LiveCatchup {
     enabled: bool,
+    jump_only: bool,
     following: bool,
     cushion: f64,
     above_since: Option<Instant>,
     last_jump: Option<Instant>,
+    boosting: bool,
+    boost_since: Option<Instant>,
 }
+
+/// What the catch-up wants this iteration.
+pub struct CatchupStep {
+    /// Seek here (same path as a keypress).
+    pub jump: Option<f64>,
+    /// Speed to play at (the user's, or 1.05 while catching up).
+    pub speed: f64,
+    /// The user's speed (> 1x) ran out of buffer: reset it to 1x.
+    pub user_speed_reset: bool,
+}
+
+/// Speed of the smooth catch-up.
+pub const CATCHUP_SPEED: f64 = 1.05;
 
 /// Default seconds left downloaded after the landing point. Fragments
 /// stream in at encoding pace, so this is real headroom against a
@@ -319,9 +343,17 @@ pub fn live_cushion() -> f64 {
 
 impl LiveCatchup {
     pub fn new(is_live: bool) -> Self {
-        let enabled = is_live && std::env::var("RTV_LIVE_CATCHUP").map(|v| v != "0").unwrap_or(true);
-        let cushion = live_cushion();
-        Self { enabled, following: true, cushion, above_since: None, last_jump: None }
+        let mode = std::env::var("RTV_LIVE_CATCHUP").unwrap_or_default();
+        Self {
+            enabled: is_live && mode != "0",
+            jump_only: mode == "jump",
+            following: true,
+            cushion: live_cushion(),
+            above_since: None,
+            last_jump: None,
+            boosting: false,
+            boost_since: None,
+        }
     }
 
     /// A seek (user or catch-up) from `now` to `target`, with `max_t`
@@ -333,38 +365,89 @@ impl LiveCatchup {
             self.following = true;
         }
         self.above_since = None;
+        self.boost_since = None;
+        self.boosting = false;
     }
 
     pub fn on_pause(&mut self) {
         self.following = false;
         self.above_since = None;
+        self.boost_since = None;
+        self.boosting = false;
     }
 
     /// Call once per loop iteration. `ready` = playing normally (not
-    /// paused, master anchored, no seek landing pending). Returns the
-    /// target to seek to when a catch-up jump is due.
-    pub fn poll(&mut self, now: f64, ready: bool) -> Option<f64> {
-        if !self.enabled || !self.following || !ready || crate::hlsdvr::ad_playing() {
+    /// paused, master anchored, no seek landing pending);
+    /// `user_speed` = the speed the user picked.
+    pub fn poll(&mut self, now: f64, ready: bool, user_speed: f64) -> CatchupStep {
+        let mut out = CatchupStep { jump: None, speed: user_speed, user_speed_reset: false };
+        let ahead = if self.enabled && ready && !crate::hlsdvr::ad_playing() {
+            crate::hlsdvr::edge_ahead_of(now)
+        } else {
+            None
+        };
+        let Some(ahead) = ahead else {
             self.above_since = None;
-            return None;
+            self.boost_since = None;
+            self.boosting = false;
+            return out;
+        };
+        let excess = ahead - self.cushion;
+        if user_speed > 1.0 + 1e-6 && excess < 0.25 {
+            self.boosting = false;
+            out.speed = 1.0;
+            out.user_speed_reset = true;
+            return out;
         }
-        // Sustained condition on the (smooth) downloaded-ahead figure;
-        // the landing points come every fragment, so once due, jump at
-        // the first one that gains at least 0.5 s.
-        let ahead = crate::hlsdvr::edge_ahead_of(now)?;
-        if ahead - self.cushion < 1.0 {
+        if !self.following {
             self.above_since = None;
-            return None;
+            self.boost_since = None;
+            self.boosting = false;
+            return out;
         }
-        let since = *self.above_since.get_or_insert_with(Instant::now);
-        let cooled = self.last_jump.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true);
-        if since.elapsed() < Duration::from_secs(4) || !cooled {
-            return None;
+        // Large lag: jump.
+        let jump_excess = if self.jump_only { 1.0 } else { 6.0 };
+        if excess >= jump_excess {
+            let since = *self.above_since.get_or_insert_with(Instant::now);
+            let cooled =
+                self.last_jump.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true);
+            if since.elapsed() >= Duration::from_secs(4) && cooled {
+                if let Some(t) =
+                    crate::hlsdvr::live_jump_point(now, self.cushion).filter(|t| t - now >= 0.5)
+                {
+                    self.above_since = None;
+                    self.last_jump = Some(Instant::now());
+                    self.boosting = false;
+                    out.jump = Some(t);
+                    return out;
+                }
+            }
+        } else {
+            self.above_since = None;
         }
-        let target = crate::hlsdvr::live_jump_point(now, self.cushion).filter(|t| t - now >= 0.5)?;
-        self.above_since = None;
-        self.last_jump = Some(Instant::now());
-        Some(target)
+        // Smooth catch-up (only at the user's 1x).
+        if self.jump_only || (user_speed - 1.0).abs() > 1e-6 {
+            self.boosting = false;
+            self.boost_since = None;
+            return out;
+        }
+        if self.boosting {
+            if excess <= 0.25 {
+                self.boosting = false;
+            }
+        } else if excess >= 1.0 {
+            let since = *self.boost_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_secs(2) {
+                self.boosting = true;
+                self.boost_since = None;
+            }
+        } else {
+            self.boost_since = None;
+        }
+        if self.boosting {
+            out.speed = CATCHUP_SPEED;
+        }
+        out
     }
 }
 
@@ -414,11 +497,15 @@ pub fn plan_frame(
     vidclk: &FfClock,
     master: &MasterClock,
 ) -> FramePlan {
-    let natural_delay = vp_duration(last_shown_pts, frame_pts, fallback_frame_dur, max_frame_dur);
+    // Playback speed: PTS gaps and clock drift are MEDIA seconds;
+    // frame_timer runs on wall time → divide both by the speed.
+    let speed = master.speed().clamp(0.1, 10.0);
+    let natural_delay =
+        vp_duration(last_shown_pts, frame_pts, fallback_frame_dur, max_frame_dur) / speed;
     let vid_now = vidclk.now();
     let master_now = master.now();
     let diff = if vid_now.is_finite() && master_now.is_finite() {
-        vid_now - master_now
+        (vid_now - master_now) / speed
     } else {
         0.0
     };
@@ -448,4 +535,225 @@ pub fn plan_frame(
     }
 
     FramePlan::Show
+}
+
+// ---------------------------------------------------------------
+// Playback controls shared by both frontends: speed, A-B loop,
+// resume position.
+// ---------------------------------------------------------------
+
+/// Speed steps for `[` / `]` (mpv-like granularity near 1.0).
+pub const SPEED_STEPS: [f64; 10] = [0.5, 0.6, 0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+/// Next speed step from `cur` in direction `dir` (+1 faster, -1 slower).
+pub fn next_speed(cur: f64, dir: i32) -> f64 {
+    if dir > 0 {
+        SPEED_STEPS.iter().copied().find(|&s| s > cur + 1e-6).unwrap_or(SPEED_STEPS[SPEED_STEPS.len() - 1])
+    } else {
+        SPEED_STEPS.iter().rev().copied().find(|&s| s < cur - 1e-6).unwrap_or(SPEED_STEPS[0])
+    }
+}
+
+/// Applies a playback speed to the clocks AND the audio sink (WSOLA
+/// time-stretch, same pitch). Order: the clocks rebase at the current
+/// position first, then the sink switches; the samples already queued
+/// in the device (≤ 1 period) play at the old speed — a few ms of
+/// drift the ×1.02 limiter/next callback absorb.
+pub fn apply_speed(master: &MasterClock, audio: &Option<AudioHandle>, speed: f64) {
+    master.set_speed(speed);
+    if let Some(a) = audio.as_ref() {
+        a.set_speed(speed);
+    }
+}
+
+/// "1.25x" style label (no trailing zeros).
+pub fn speed_label(s: f64) -> String {
+    let t = format!("{s:.2}");
+    let t = t.trim_end_matches('0').trim_end_matches('.');
+    format!("{t}x")
+}
+
+/// A-B loop: first press sets A, second sets B (must be after A),
+/// third clears.
+#[derive(Default)]
+pub struct AbLoop {
+    pub a: Option<f64>,
+    pub b: Option<f64>,
+}
+
+impl AbLoop {
+    /// Handles a key press at media time `t`; returns the OSD text.
+    pub fn press(&mut self, t: f64) -> String {
+        match (self.a, self.b) {
+            (None, _) => {
+                self.a = Some(t);
+                format!("A-B loop: A = {}", fmt_time(t))
+            }
+            (Some(a), None) if t > a + 0.2 => {
+                self.b = Some(t);
+                format!("A-B loop: {} → {}", fmt_time(a), fmt_time(t))
+            }
+            (Some(_), None) => {
+                // B before (or at) A: restart with A here.
+                self.a = Some(t);
+                format!("A-B loop: A = {}", fmt_time(t))
+            }
+            _ => {
+                *self = Self::default();
+                "A-B loop: off".to_string()
+            }
+        }
+    }
+
+    /// Where to jump when playback reached B (Some(A)), else None.
+    pub fn wrap(&self, now: f64) -> Option<f64> {
+        match (self.a, self.b) {
+            (Some(a), Some(b)) if now.is_finite() && now >= b => Some(a),
+            _ => None,
+        }
+    }
+
+    /// Short HUD tag ("A-" while only A is set, "A-B" when looping).
+    pub fn tag(&self) -> Option<&'static str> {
+        match (self.a, self.b) {
+            (Some(_), Some(_)) => Some("🔁A-B"),
+            (Some(_), None) => Some("🔁A-"),
+            _ => None,
+        }
+    }
+}
+
+/// Resume positions ("continue where you left off", `--resume`).
+///
+/// One line per media in `<state dir>/resume`: `<seconds>\t<key>`,
+/// most recent first, capped at 200 entries. The key is the canonical
+/// path for local files and the argument as typed for URLs (the
+/// resolved CDN URL changes every time). State dir:
+/// `$RTV_STATE_DIR`, else `$XDG_STATE_HOME/rtv`, `~/.local/state/rtv`,
+/// `%LOCALAPPDATA%\rtv` on Windows.
+pub mod resume {
+    use std::path::PathBuf;
+
+    const MAX_ENTRIES: usize = 200;
+
+    fn state_dir() -> Option<PathBuf> {
+        if let Some(d) = std::env::var_os("RTV_STATE_DIR") {
+            return Some(PathBuf::from(d));
+        }
+        #[cfg(windows)]
+        {
+            std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("rtv"))
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+                return Some(PathBuf::from(d).join("rtv"));
+            }
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/rtv"))
+        }
+    }
+
+    fn file() -> Option<PathBuf> {
+        state_dir().map(|d| d.join("resume"))
+    }
+
+    /// Key for a user argument (path or URL).
+    pub fn key_for(arg: &str) -> String {
+        if crate::source::is_url(arg) {
+            return arg.to_string();
+        }
+        std::fs::canonicalize(arg)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| arg.to_string())
+    }
+
+    fn read_all() -> Vec<(f64, String)> {
+        let Some(f) = file() else { return Vec::new() };
+        let Ok(text) = std::fs::read_to_string(f) else { return Vec::new() };
+        text.lines()
+            .filter_map(|l| {
+                let (pos, key) = l.split_once('\t')?;
+                Some((pos.parse::<f64>().ok().filter(|p| p.is_finite())?, key.to_string()))
+            })
+            .collect()
+    }
+
+    /// Saved position for `key`, if any.
+    pub fn load(key: &str) -> Option<f64> {
+        read_all().into_iter().find(|(_, k)| k == key).map(|(p, _)| p)
+    }
+
+    /// Stores `pos` for `key` — or forgets it when `pos` is None
+    /// (watched to the end, or quit in the first seconds).
+    pub fn store(key: &str, pos: Option<f64>) {
+        let Some(f) = file() else { return };
+        let mut all: Vec<(f64, String)> = read_all().into_iter().filter(|(_, k)| k != key).collect();
+        if let Some(p) = pos {
+            all.insert(0, (p, key.to_string()));
+        }
+        all.truncate(MAX_ENTRIES);
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let body: String = all.iter().map(|(p, k)| format!("{p:.3}\t{k}\n")).collect();
+        let tmp = f.with_extension("tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &f);
+        }
+    }
+
+    /// Position worth remembering when leaving at `pos` of `duration`:
+    /// not in the first 10 s, not in the last 10 s (finished).
+    pub fn worth_saving(pos: f64, duration: f64) -> Option<f64> {
+        (pos.is_finite() && duration.is_finite() && pos > 10.0 && pos < duration - 10.0).then_some(pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_steps_walk_and_clamp() {
+        assert_eq!(next_speed(1.0, 1), 1.1);
+        assert_eq!(next_speed(1.0, -1), 0.9);
+        assert_eq!(next_speed(2.0, 1), 2.0);
+        assert_eq!(next_speed(0.5, -1), 0.5);
+        // Off-grid values (catch-up 1.05x) snap to the next step.
+        assert_eq!(next_speed(1.05, 1), 1.1);
+        assert_eq!(next_speed(1.05, -1), 1.0);
+        assert_eq!(speed_label(1.25), "1.25x");
+        assert_eq!(speed_label(2.0), "2x");
+        assert_eq!(speed_label(0.5), "0.5x");
+    }
+
+    #[test]
+    fn ab_loop_cycle() {
+        let mut ab = AbLoop::default();
+        ab.press(10.0);
+        assert_eq!(ab.wrap(50.0), None);
+        ab.press(5.0); // before A → A moves
+        assert_eq!(ab.a, Some(5.0));
+        ab.press(12.0);
+        assert_eq!(ab.wrap(11.9), None);
+        assert_eq!(ab.wrap(12.0), Some(5.0));
+        ab.press(20.0);
+        assert!(ab.a.is_none() && ab.b.is_none());
+    }
+
+    #[test]
+    fn resume_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rtv-resume-test-{}", std::process::id()));
+        std::env::set_var("RTV_STATE_DIR", &dir);
+        resume::store("a.mkv", Some(42.5));
+        resume::store("b.mkv", Some(7.0));
+        assert_eq!(resume::load("a.mkv"), Some(42.5));
+        resume::store("a.mkv", None);
+        assert_eq!(resume::load("a.mkv"), None);
+        assert_eq!(resume::load("b.mkv"), Some(7.0));
+        assert_eq!(resume::worth_saving(5.0, 100.0), None);
+        assert_eq!(resume::worth_saving(95.0, 100.0), None);
+        assert_eq!(resume::worth_saving(50.0, 100.0), Some(50.0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

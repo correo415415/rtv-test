@@ -83,6 +83,10 @@ struct FfClockInner {
     /// then the master jumped backwards (+1900 ms of avdiff).
     /// INFINITY = no limit (vidclk).
     staleness: f64,
+    /// Playback speed: media seconds per wall second while running.
+    /// `staleness` stays in WALL seconds (it measures how long the
+    /// producer has been silent, not media time).
+    speed: f64,
 }
 
 impl FfClock {
@@ -95,6 +99,7 @@ impl FfClock {
                 pts_at_pause: 0.0,
                 anchored: false,
                 staleness: f64::INFINITY,
+                speed: 1.0,
             }),
             paused: AtomicU8::new(0),
             serial: AtomicI32::new(0),
@@ -170,9 +175,27 @@ impl FfClock {
         // Freeze the current effective pts and restart from there
         // (covers both "never anchored" and "anchored but stale").
         let elapsed = g.last_updated.elapsed().as_secs_f64().min(g.staleness);
-        g.pts += elapsed;
+        g.pts += elapsed * g.speed;
         g.last_updated = Instant::now();
         g.anchored = true;
+    }
+
+    /// Changes the playback speed WITHOUT a jump: the current
+    /// effective pts becomes the new base and extrapolation continues
+    /// at `speed` from here. (Rebasing restarts the staleness window;
+    /// at most one extra 0.25 s of extrapolation on the audio clock.)
+    pub fn set_speed(&self, speed: f64) {
+        let mut g = self.inner.lock();
+        if g.anchored && self.paused.load(Ordering::Acquire) == 0 {
+            let elapsed = g.last_updated.elapsed().as_secs_f64().min(g.staleness);
+            g.pts += elapsed * g.speed;
+            g.last_updated = Instant::now();
+        }
+        g.speed = speed;
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.inner.lock().speed
     }
 }
 
@@ -192,7 +215,7 @@ impl Clock for FfClock {
         // but using `Instant`, which is monotonic with no fixed origin.
         // Capped at `staleness`: with no fresh data the clock freezes.
         let elapsed = g.last_updated.elapsed().as_secs_f64().min(g.staleness);
-        g.pts + elapsed
+        g.pts + elapsed * g.speed
     }
 
     fn pause(&self) {
@@ -201,7 +224,7 @@ impl Clock for FfClock {
             // no race window between computing and writing).
             let mut g = self.inner.lock();
             let elapsed = g.last_updated.elapsed().as_secs_f64().min(g.staleness);
-            g.pts_at_pause = g.pts + elapsed;
+            g.pts_at_pause = g.pts + elapsed * g.speed;
         }
     }
 
@@ -280,6 +303,17 @@ impl MasterClock {
         if let Some(a) = &self.audclk {
             a.retarget(t);
         }
+    }
+    /// Playback speed for BOTH clocks (the audio sink stretches its
+    /// output to match; see `AudioHandle::set_speed`).
+    pub fn set_speed(&self, speed: f64) {
+        self.vidclk.set_speed(speed);
+        if let Some(a) = &self.audclk {
+            a.set_speed(speed);
+        }
+    }
+    pub fn speed(&self) -> f64 {
+        self.vidclk.speed()
     }
 }
 
@@ -506,6 +540,24 @@ mod tests {
         assert!(c.anchored());
         sleep(Duration::from_millis(50));
         assert!(c.now() > 10.04, "clock runs after force_anchor: {}", c.now());
+    }
+
+    #[test]
+    fn speed_scales_extrapolation_without_jump() {
+        let c = FfClock::new();
+        c.set_pts(10.0, 0);
+        std::thread::sleep(Duration::from_millis(50));
+        let before = c.now();
+        c.set_speed(2.0);
+        let after = c.now();
+        assert!((after - before).abs() < 0.01, "jump on set_speed: {before} -> {after}");
+        std::thread::sleep(Duration::from_millis(100));
+        let adv = c.now() - after;
+        assert!((0.19..0.26).contains(&adv), "2x advanced {adv} in 100 ms");
+        c.pause();
+        let p = c.now();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(c.now(), p);
     }
 
     #[test]

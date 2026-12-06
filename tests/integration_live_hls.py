@@ -26,6 +26,9 @@ Checks, from the RTV_SYNC_LOG and the screen (pyte):
   * the ← seek lands (frames after the # SEEK line);
   * with audio: |avdiff| p95 < 150 ms once settled;
   * q exits cleanly within 5 s.
+  * RTV_EXPECT_CATCHUP=1 (run_all's integration_live_catchup, with
+    RTV_LIVE_CUSHION=0.5): the catch-up acts after the stall/cut — 1.05x
+    (PTS slope ≈ 1.05, audio in sync, back to 1.0x) or a forward jump.
 
 Usage: integration_live_hls.py <rtv> [extra rtv args, e.g. --no-audio]
 (needs ffmpeg on PATH; pyte)
@@ -264,13 +267,21 @@ def run(rtv, tmp, extra):
     p.wait()
     srv.shutdown()
 
-    frames, seeks = [], []
+    frames, seeks, speeds, fwd_seeks = [], [], [], []
     rtv_t0 = None
     for line in open(log, errors="replace"):
         if line.startswith("# SEEK"):
             w = re.search(r"wall=([\d.]+)", line)
+            tg = re.search(r"target=([\d.-]+) now=([\d.-]+)", line)
             if w:
                 seeks.append(float(w[1]))
+                if tg and float(tg[1]) > float(tg[2]):
+                    fwd_seeks.append(float(w[1]))
+            continue
+        if line.startswith("# SPEED"):
+            w = re.search(r"wall=([\d.]+) speed=([\d.]+)", line)
+            if w:
+                speeds.append((float(w[1]), float(w[2])))
             continue
         if line.startswith("#"):
             continue
@@ -335,6 +346,33 @@ def run(rtv, tmp, extra):
               f"{(after[0] - seeks[-1]) if after else -1:.2f}s)")
     else:
         check(False, "← seek registered (# SEEK in the log)")
+
+    # RTV_EXPECT_CATCHUP=1 (run with a small RTV_LIVE_CUSHION): after
+    # the stall and the origin cut the player is behind → the catch-up
+    # must act: 1.05x (smooth, measured PTS slope, audio in sync) or,
+    # with a big backlog, a forward jump.
+    if os.environ.get("RTV_EXPECT_CATCHUP") == "1":
+        boosts = []
+        for i, (w, sp) in enumerate(speeds):
+            if abs(sp - 1.05) < 1e-3:
+                end = speeds[i + 1][0] if i + 1 < len(speeds) else walls[-1]
+                boosts.append((w, end))
+        check(boosts or fwd_seeks,
+              f"catch-up acted: 1.05x windows {[(round(a, 1), round(b, 1)) for a, b in boosts]}, "
+              f"forward jumps {[round(x, 1) for x in fwd_seeks]}")
+        for a, b in boosts:
+            sel = [f for f in frames if a + 0.5 <= f[0] <= b - 0.2]
+            if len(sel) < 30 or any(a <= x <= b for x in seeks):
+                continue
+            slope = (sel[-1][1] - sel[0][1]) / (sel[-1][0] - sel[0][0])
+            check(abs(slope - 1.05) < 0.03, f"1.05x window: PTS slope {slope:.3f}")
+            ad = sorted(abs(f[2]) for f in sel if f[2] is not None)
+            if ad and len(sys.argv) <= 2:
+                p95 = ad[int(len(ad) * 0.95)]
+                check(p95 < 60, f"1.05x window: |avdiff| p95 {p95:.1f} ms")
+        if boosts:
+            check(any(abs(sp - 1.0) < 1e-3 for w, sp in speeds if w > boosts[0][0]),
+                  "back to 1.0x once caught up")
 
     diffs = sorted(abs(f[2]) for f in frames[len(frames) // 4:] if f[2] is not None)
     if diffs and any(d > 0 for d in diffs):

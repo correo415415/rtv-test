@@ -76,6 +76,29 @@ pub struct Config {
     pub slang: Option<String>,
     /// Twitch channel whose chat goes in a side panel (--chat).
     pub chat: Option<String>,
+    /// Initial playback speed (--speed).
+    pub speed: f64,
+    /// `--resume`: key of this media in the resume file (None = off).
+    pub resume_key: Option<String>,
+    /// External subtitle files found next to the video (`j` cycle).
+    pub auto_subs: Vec<PathBuf>,
+    /// Playlist position (index, length) when playing several entries.
+    pub playlist: Option<(usize, usize)>,
+    /// Base name for screenshots (file stem or "stream").
+    pub media_name: String,
+}
+
+/// How a `run` ended (the playlist loop in main.rs moves on from it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The user quit (q / Esc / Ctrl-C).
+    Quit,
+    /// The media finished (EOF without --loop-video).
+    Ended,
+    /// `n` / `>`: next playlist entry.
+    Next,
+    /// `p` / `<`: previous playlist entry.
+    Prev,
 }
 
 /// One option in the subtitle cycle (`j`/`J` key):
@@ -206,7 +229,7 @@ fn hud_rows_for(cols: u16, rows: u16) -> u16 {
     }
 }
 
-pub fn run(cfg: Config) -> Result<()> {
+pub fn run(cfg: Config) -> Result<Outcome> {
     let backend = renderer::detect_backend(cfg.forced_backend.as_deref());
     let (mut term_cols, mut rows) = terminal::size().unwrap_or((80, 24));
     // Twitch chat side panel (--chat): `cols` is the width left for
@@ -282,6 +305,14 @@ pub fn run(cfg: Config) -> Result<()> {
     if let SubMode::File(p) = &cfg.sub_mode {
         sub_choices.push(SubChoice::External(p.clone()));
     }
+    // External files found next to the video (movie.srt, movie.en.ass)
+    // join the cycle; `--sub` alone picks the first one when the
+    // container has no subtitle track of its own.
+    let n_auto = cfg.auto_subs.len();
+    for p in &cfg.auto_subs {
+        sub_choices.push(SubChoice::External(p.clone()));
+    }
+    let first_embedded = sub_choices.len();
     for t in &sub_tracks {
         sub_choices.push(SubChoice::Embedded(t.stream_index));
     }
@@ -290,12 +321,12 @@ pub fn run(cfg: Config) -> Result<()> {
         SubMode::File(_) => 1,
         SubMode::Embedded => {
             if sub_tracks.is_empty() {
-                0
+                usize::from(n_auto > 0)
             } else {
                 // --sid/--slang pick a specific track; without them,
                 // the container's first text track.
                 let pos = tracks::select(&sub_tracks, cfg.sid, cfg.slang.as_deref()).unwrap_or(0);
-                1 + pos // +1 for the leading Off (no external in this mode)
+                first_embedded + pos
             }
         }
     };
@@ -311,7 +342,9 @@ pub fn run(cfg: Config) -> Result<()> {
             0
         }
     };
-    let mut sub_rows = sub_rows_for(rows, sub_track.is_some());
+    // Bitmap tracks (PGS/DVD) are drawn into the picture: no text rows.
+    let has_text_subs = |t: &Option<subs::SubTrack>| t.as_ref().is_some_and(|t| !t.bitmap);
+    let mut sub_rows = sub_rows_for(rows, has_text_subs(&sub_track));
     // Cache of the last painted subtitle text (anti-flicker, same
     // philosophy as HudCache): (cols, rows, first_row, text).
     let mut sub_cache: Option<(u16, u16, u16, String)> = None;
@@ -350,6 +383,25 @@ pub fn run(cfg: Config) -> Result<()> {
 
     // Initial volume (Pipeline::open already set it to 100).
     let mut volume: i32 = 100;
+
+    // Playback controls: the speed the user picked and the one in
+    // effect (they differ while the live catch-up plays at 1.05x),
+    // A-B loop, audio/subtitle offsets, frame-step state, screenshot
+    // in flight.
+    let mut user_speed: f64 = cfg.speed.clamp(0.5, 2.0);
+    let mut applied_speed: f64 = 1.0;
+    if (user_speed - 1.0).abs() > 1e-6 {
+        playback::apply_speed(&master, &audio_handle, user_speed);
+        applied_speed = user_speed;
+    }
+    let mut ab = playback::AbLoop::default();
+    let mut audio_offset_ms: i32 = 0;
+    let mut sub_offset_ms: i32 = 0;
+    // Frame-stepped while paused: on resume the audio must be
+    // re-landed at the frame on screen (like a seek landing).
+    let mut step_realign = false;
+    let mut snapshot_rx: Option<crossbeam_channel::Receiver<Result<PathBuf, String>>> = None;
+    let mut outcome = Outcome::Ended;
 
     // Transient HUD OSD (feedback on track cycling and startup):
     // text + creation instant; shown ~2.5 s on HUD line 1 and expires
@@ -527,6 +579,15 @@ pub fn run(cfg: Config) -> Result<()> {
     // Live: jump back toward the edge when latency piles up.
     let mut catchup = playback::LiveCatchup::new(is_live);
 
+    // --resume: start where this media was left last time.
+    let mut startup_cmds: Vec<Cmd> = Vec::new();
+    if let (Some(key), false) = (cfg.resume_key.as_deref(), is_live) {
+        if let Some(p) = playback::resume::load(key).filter(|p| *p < dec.duration - 5.0) {
+            startup_cmds.push(Cmd::SeekAbs(p));
+            osd = Some((format!("Resuming at {}", fmt_time(p)), Instant::now()));
+        }
+    }
+
     'main: loop {
         // 0) Audio gate valve: if no video frame has been shown
         //    within 10 s (broken video stream, decoder stuck on
@@ -536,12 +597,37 @@ pub fn run(cfg: Config) -> Result<()> {
 
         // 1) Input.
         let mut cmds = input::poll_command().unwrap_or_default();
-        // Live catch-up: injected as a regular seek (same atomic order
-        // and audio landing as a keypress).
+        if !startup_cmds.is_empty() {
+            cmds.splice(0..0, startup_cmds.drain(..));
+        }
+        // Live catch-up: 1.05x while a little behind, or a jump
+        // injected as a regular seek (same atomic order and audio
+        // landing as a keypress).
         let ready = !master.is_paused() && !pending_video_landing && !pending_audio_landing
             && (!using_audio || master.master_anchored());
-        if let Some(t) = catchup.poll(master.now(), ready) {
+        let catch = catchup.poll(master.now(), ready, user_speed);
+        if let Some(t) = catch.jump {
             cmds.push(Cmd::SeekRel(t - master.now()));
+        }
+        if catch.user_speed_reset {
+            user_speed = 1.0;
+            osd = Some(("Speed: 1x (live edge reached)".to_string(), Instant::now()));
+        }
+        let catch_boost = (catch.speed - user_speed).abs() > 1e-6;
+        // A-B loop: past B → back to A (keyframe <= A).
+        if let Some(a) = ab.wrap(master.now()).filter(|_| ready) {
+            cmds.push(Cmd::SeekAbs(a));
+        }
+        // Screenshot finished?
+        if let Some(rx) = snapshot_rx.as_ref() {
+            if let Ok(r) = rx.try_recv() {
+                let msg = match r {
+                    Ok(p) => format!("Screenshot: {}", p.display()),
+                    Err(e) => format!("Screenshot failed: {e}"),
+                };
+                osd = Some((msg, Instant::now()));
+                snapshot_rx = None;
+            }
         }
         // Chat panel: repaint when there are new messages (≤ 10/s) or
         // after anything wiped it (2J, resize).
@@ -578,7 +664,7 @@ pub fn run(cfg: Config) -> Result<()> {
         if help_visible && help_dirty {
             let mut sol = so.lock();
             let _ = renderer_.clear_screen(&mut sol);
-            draw_help(&mut sol, cols, rows, is_live, chat.is_some());
+            draw_help(&mut sol, cols, rows, is_live, chat.is_some(), cfg.playlist.is_some());
             let _ = sol.flush();
             drop(sol);
             help_dirty = false;
@@ -600,7 +686,10 @@ pub fn run(cfg: Config) -> Result<()> {
                 c => c,
             };
             match cmd {
-                Cmd::Quit => break 'main,
+                Cmd::Quit => {
+                    outcome = Outcome::Quit;
+                    break 'main;
+                }
                 Cmd::ToggleChat | Cmd::ToggleHelp => {}
                 Cmd::TogglePause => {
                     if master.is_paused() {
@@ -609,6 +698,20 @@ pub fn run(cfg: Config) -> Result<()> {
                             a.play_stream();
                         }
                         frame_timer = wall_now_f64();
+                        if step_realign {
+                            // Frame-stepped: the audio still sits where
+                            // the pause began. Re-land everything at the
+                            // frame on screen, exactly like a seek
+                            // landing (serial bump → stale chunks
+                            // muted; hold until the audio anchors).
+                            step_realign = false;
+                            master.set(last_shown_pts);
+                            if let Some(a) = audio_handle.as_ref() {
+                                a.seek(last_shown_pts);
+                            }
+                            held_frame_serial = Some(dec.current_serial());
+                            hold_started = Some(Instant::now());
+                        }
                     } else {
                         master.pause();
                         if let Some(a) = audio_handle.as_ref() {
@@ -617,7 +720,7 @@ pub fn run(cfg: Config) -> Result<()> {
                         catchup.on_pause();
                     }
                 }
-                Cmd::SeekRel(..) | Cmd::MouseClick(..) => {
+                Cmd::SeekRel(..) | Cmd::MouseClick(..) | Cmd::SeekAbs(..) => {
                     let now = master.now();
                     // Clamp: keep 0.5 s of margin before the end so we
                     // don't land exactly on EOF (frozen screen).
@@ -633,6 +736,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     }
                     let target = match cmd {
                         Cmd::SeekRel(delta) => (now + delta).max(min_t).min(max_t),
+                        Cmd::SeekAbs(t) => t.max(min_t).min(max_t),
                         Cmd::MouseClick(mc, mr) => {
                             // Only reacts if the click lands on the HUD
                             // progress BAR (with 1 cell of grace on each
@@ -697,7 +801,11 @@ pub fn run(cfg: Config) -> Result<()> {
                     // would get stuck in place); BACKWARD lands on the
                     // keyframe <= target, as usual. With the mouse the
                     // direction is relative to the current position.
-                    dec.seek_dir(target, target > now);
+                    // SeekAbs (A-B wrap, resume) wants the keyframe
+                    // <= target: landing a GOP AFTER A would skip the
+                    // start of the loop.
+                    dec.seek_dir(target, target > now && !matches!(cmd, Cmd::SeekAbs(_)));
+                    step_realign = false;
                     // Discard the in-flight frame: its serial is stale now.
                     pending = None;
                     // A real seek drains the queue and re-decodes at the
@@ -808,7 +916,7 @@ pub fn run(cfg: Config) -> Result<()> {
                         // Does the layout change? (the 2 reserved rows
                         // appear/disappear) → recompute dims and redraw
                         // the last frame right away (like a resize).
-                        let new_sub_rows = sub_rows_for(rows, sub_track.is_some());
+                        let new_sub_rows = sub_rows_for(rows, has_text_subs(&sub_track));
                         if new_sub_rows != sub_rows {
                             sub_rows = new_sub_rows;
                             let (nw, nh, _, _) = compute_layout(
@@ -863,7 +971,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     cols = video_cols(term_cols, chat_visible);
                     rows = r.max(3);
                     hud_lines = hud_rows_for(cols, rows);
-                    sub_rows = sub_rows_for(rows, sub_track.is_some());
+                    sub_rows = sub_rows_for(rows, has_text_subs(&sub_track));
                     let (nw, nh, _, _) = compute_layout(
                         backend,
                         dec.source_size,
@@ -909,9 +1017,124 @@ pub fn run(cfg: Config) -> Result<()> {
                         osd = Some((format!("Quality: {label}"), Instant::now()));
                     }
                 }
+                Cmd::Speed(d) => {
+                    user_speed = playback::next_speed(user_speed, d);
+                    osd = Some((format!("Speed: {}", playback::speed_label(user_speed)), Instant::now()));
+                }
+                Cmd::SpeedReset => {
+                    user_speed = 1.0;
+                    osd = Some(("Speed: 1x".to_string(), Instant::now()));
+                }
+                Cmd::FrameStep(d) => {
+                    if !master.is_paused() {
+                        master.pause();
+                        if let Some(a) = audio_handle.as_ref() {
+                            a.pause_stream();
+                        }
+                        catchup.on_pause();
+                    }
+                    if d < 0 {
+                        // Backward: exact re-decode (keyframe <= target,
+                        // then drop until the target) landing on the
+                        // frame BEFORE the one on screen.
+                        let (min_t, _) = playback::seek_window(
+                            is_live, live_start_pts, max_live_pts, dec.duration,
+                        );
+                        let target = (last_shown_pts - 1.5 * fallback_frame_dur).max(min_t);
+                        if target < last_shown_pts - 1e-3 {
+                            dec.refine_at(target);
+                            pending = None;
+                        }
+                    }
+                    // Forward: simply the next queued frame.
+                    show_one_frame_paused = true;
+                    step_realign = true;
+                    refine_deadline = None;
+                    refine_catchup = None;
+                }
+                Cmd::AbLoop => {
+                    let msg = if is_live {
+                        "A-B loop: not available on live streams".to_string()
+                    } else {
+                        ab.press(last_shown_pts)
+                    };
+                    osd = Some((msg, Instant::now()));
+                }
+                Cmd::Screenshot => {
+                    let msg = if snapshot_rx.is_some() {
+                        "Screenshot: still saving the previous one…".to_string()
+                    } else {
+                        snapshot_rx = Some(crate::snapshot::spawn(
+                            cfg.path.clone(),
+                            last_shown_pts,
+                            cfg.media_name.clone(),
+                            is_live,
+                        ));
+                        "Screenshot…".to_string()
+                    };
+                    osd = Some((msg, Instant::now()));
+                }
+                Cmd::AudioOffset(d) => {
+                    let msg = match audio_handle.as_ref() {
+                        Some(a) => {
+                            audio_offset_ms = (audio_offset_ms + d).clamp(-10_000, 10_000);
+                            a.set_offset_ms(audio_offset_ms);
+                            format!("Audio offset: {audio_offset_ms:+} ms")
+                        }
+                        None => "Audio offset: no audio".to_string(),
+                    };
+                    osd = Some((msg, Instant::now()));
+                }
+                Cmd::SubOffset(d) => {
+                    sub_offset_ms = (sub_offset_ms + d).clamp(-60_000, 60_000);
+                    sub_cache = None;
+                    osd = Some((format!("Subtitle offset: {sub_offset_ms:+} ms"), Instant::now()));
+                }
+                Cmd::Playlist(d) => match cfg.playlist {
+                    Some((i, n)) if (d > 0 && i + 1 < n) || (d < 0 && i > 0) => {
+                        outcome = if d > 0 { Outcome::Next } else { Outcome::Prev };
+                        break 'main;
+                    }
+                    Some(_) => {
+                        let edge = if d > 0 { "last" } else { "first" };
+                        osd = Some((format!("Playlist: already at the {edge} entry"), Instant::now()));
+                    }
+                    None => osd = Some(("Playlist: single file".to_string(), Instant::now())),
+                },
                 Cmd::None | Cmd::GoLive => {}
             }
         }
+
+        // Speed in effect: the user's, or the catch-up's 1.05x (unless
+        // the user just changed theirs).
+        let want_speed = if catch_boost && (catch.speed - playback::CATCHUP_SPEED).abs() < 1e-6 {
+            catch.speed
+        } else {
+            user_speed
+        };
+        if (want_speed - applied_speed).abs() > 1e-6 {
+            playback::apply_speed(&master, &audio_handle, want_speed);
+            applied_speed = want_speed;
+            if let Some(log) = sync_log.as_mut() {
+                let _ = writeln!(log, "# SPEED wall={:.4} speed={:.3}", wall_now_f64(), want_speed);
+            }
+        }
+        // Extra HUD tags: speed, A-B loop, playlist position.
+        let hud_extra = {
+            let mut e = String::new();
+            if (applied_speed - 1.0).abs() > 1e-6 {
+                e.push_str(&format!(" ⏩{}", playback::speed_label(applied_speed)));
+            }
+            if let Some(t) = ab.tag() {
+                e.push(' ');
+                e.push_str(t);
+            }
+            if let Some((i, n)) = cfg.playlist {
+                e.push_str(&format!(" [{}/{n}]", i + 1));
+            }
+            e
+        };
+        let sub_t_off = f64::from(sub_offset_ms) / 1000.0;
 
         // 1.1) Live auto-downgrade (network slower than real time).
         if let Some(label) = crate::hlsdvr::take_auto_downgrade() {
@@ -979,7 +1202,13 @@ pub fn run(cfg: Config) -> Result<()> {
         //    target's) and paint it without leaving the pause.
         if master.is_paused() {
             if show_one_frame_paused {
-                if let Ok(mut frame) = dec.rx.recv_timeout(Duration::from_millis(200)) {
+                // A frame-step forward takes the frame already pulled
+                // (postponed by the wait) before the queue.
+                let got = match pending.take() {
+                    Some(f) => Ok(f),
+                    None => dec.rx.recv_timeout(Duration::from_millis(200)),
+                };
+                if let Ok(mut frame) = got {
                     if frame.serial == dec.current_serial() {
                         // Decoder-NATIVE dims (before the player-side
                         // rescale) — this is what the sync-log records
@@ -998,6 +1227,12 @@ pub fn run(cfg: Config) -> Result<()> {
                             }
                             pending_audio_landing = false;
                         }
+                        if step_realign {
+                            // Frame step: the paused clock (HUD) shows
+                            // the stepped frame's time.
+                            master.retarget(frame.pts);
+                        }
+                        burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
                         let vid_rows = rows.saturating_sub(hud_lines + sub_rows).max(1);
                         let (ox, oy) = offsets_for_frame(
                             backend, cell_px, frame.width, frame.height, cols, vid_rows,
@@ -1055,7 +1290,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 sub_rows,
                 vb,
                 sub_track.as_ref(),
-                last_shown_pts,
+                last_shown_pts - sub_t_off,
                 &mut sub_cache,
             );
             let live_hud = if is_live {
@@ -1084,6 +1319,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 cfg.show_stats,
                 true,
                 osd.as_ref().map(|(s, _)| s.as_str()),
+                &hud_extra,
                 &mut hud_cache,
             );
             continue;
@@ -1177,6 +1413,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 }
                 pending_audio_landing = false;
             }
+            burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
             {
                 let vid_rows = rows.saturating_sub(hud_lines + sub_rows).max(1);
                 let (ox, oy) =
@@ -1238,7 +1475,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 sub_rows,
                 Some(vb),
                 sub_track.as_ref(),
-                frame.pts,
+                frame.pts - sub_t_off,
                 &mut sub_cache,
             );
             let live_hud = if is_live {
@@ -1267,6 +1504,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 cfg.show_stats,
                 false,
                 osd.as_ref().map(|(s, _)| s.as_str()),
+                &hud_extra,
                 &mut hud_cache,
             );
             last_frame = Some(frame);
@@ -1422,6 +1660,8 @@ pub fn run(cfg: Config) -> Result<()> {
             }
         }
 
+        burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
+
         // 6) Draw the frame + HUD. The layout (centering offsets) is
         //    recomputed PER FRAME from the frame's REAL dims: during a
         //    resize, frames with old and new dims coexist, and each
@@ -1501,7 +1741,7 @@ pub fn run(cfg: Config) -> Result<()> {
             sub_rows,
             Some(vb),
             sub_track.as_ref(),
-            frame.pts,
+            frame.pts - sub_t_off,
             &mut sub_cache,
         );
         let live_hud = if is_live {
@@ -1530,6 +1770,7 @@ pub fn run(cfg: Config) -> Result<()> {
             cfg.show_stats,
             false,
             osd.as_ref().map(|(s, _)| s.as_str()),
+            &hud_extra,
             &mut hud_cache,
         );
         last_frame = Some(frame);
@@ -1565,8 +1806,35 @@ pub fn run(cfg: Config) -> Result<()> {
     if let Some(mut a) = audio_handle.take() {
         a.stop();
     }
+    // --resume: remember where we left (or forget a finished one).
+    if let (Some(key), false) = (cfg.resume_key.as_deref(), is_live) {
+        let pos = if outcome == Outcome::Ended {
+            None
+        } else {
+            playback::resume::worth_saving(last_shown_pts, dec.duration)
+        };
+        playback::resume::store(key, pos);
+    }
     let _ = dec;
-    Ok(())
+    Ok(outcome)
+}
+
+/// Bitmap subtitles (PGS/DVD…): blend the images active at `t` into
+/// the frame about to be drawn (it stays burned into `last_frame`, so
+/// redraws after a resize keep it).
+fn burn_bitmap_subs(
+    frame: &mut decoder::RgbFrame,
+    track: Option<&subs::SubTrack>,
+    sub_offset: f64,
+    video_size: (u32, u32),
+) {
+    let Some(tr) = track.filter(|t| t.bitmap) else { return };
+    let imgs = tr.query_images(frame.pts - sub_offset);
+    if imgs.is_empty() {
+        return;
+    }
+    let canvas = if tr.canvas.0 > 0 && tr.canvas.1 > 0 { tr.canvas } else { video_size };
+    subs::blend_images(&mut frame.data, frame.width, frame.height, canvas, &imgs);
 }
 
 // (wall_now_f64 and fmt_time live in crate::playback — shared with
@@ -1579,7 +1847,7 @@ static HELP_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// Key help page, centered in the `cols`×`rows` area (the chat panel,
 /// if any, stays visible to the right).
-fn draw_help(out: &mut impl Write, cols: u16, rows: u16, is_live: bool, has_chat: bool) {
+fn draw_help(out: &mut impl Write, cols: u16, rows: u16, is_live: bool, has_chat: bool, has_playlist: bool) {
     let mut lines: Vec<(&str, &str)> = vec![
         ("Space", "pause / resume"),
         ("← / →", "seek -5 / +5 s"),
@@ -1587,7 +1855,19 @@ fn draw_help(out: &mut impl Write, cols: u16, rows: u16, is_live: bool, has_chat
         ("↑ / ↓", "volume ±5"),
         ("a / A", "next / previous audio track"),
         ("j / J", "next / previous subtitles"),
+        ("[ / ]", "slower / faster (0.5x – 2x)"),
+        ("Backspace", "normal speed"),
+        (". / ,", "frame step forward / back (pauses)"),
+        ("- / +", "audio offset -/+ 50 ms"),
+        ("z / x", "subtitle offset -/+ 50 ms"),
+        ("s", "save the frame as PNG"),
     ];
+    if !is_live {
+        lines.push(("b", "A-B loop: set A, set B, clear"));
+    }
+    if has_playlist {
+        lines.push(("n / p", "next / previous file"));
+    }
     if is_live {
         lines.push(("l / End", "back to the live edge"));
         lines.push(("v / V", "lower / raise quality"));
@@ -1819,6 +2099,7 @@ fn draw_hud_dispatch(
     show_stats: bool,
     paused: bool,
     osd: Option<&str>,
+    extra: &str,
     cache: &mut HudCache,
 ) {
     // Tiny terminal: HUD hidden — there's nothing legible to paint
@@ -1849,6 +2130,7 @@ fn draw_hud_dispatch(
         paused,
         cols,
         hud_lines,
+        extra,
     );
     // Transient OSD (track switch): replaces the HUD's main line
     // while active — it's part of the cache key, so it appears and
@@ -1929,6 +2211,7 @@ fn format_hud_lines(
     paused: bool,
     cols: u16,
     hud_lines: u16,
+    extra: &str,
 ) -> (String, String) {
     // LIVE (live = Some((base, edge))): time is measured from the
     // start of reception (clock.now() - base) and the bar represents
@@ -1956,12 +2239,12 @@ fn format_hud_lines(
         // demuxer RIGHT NOW is an ad, flag it in the HUD — ALWAYS
         // visible (not just with --stats), so you know it appeared.
         if crate::hlsdvr::ad_playing() {
-            format!("{} 🔴LIVE 📢AD", fmt_time(t))
+            format!("{} 🔴LIVE 📢AD{extra}", fmt_time(t))
         } else {
-            format!("{} 🔴LIVE", fmt_time(t))
+            format!("{} 🔴LIVE{extra}", fmt_time(t))
         }
     } else {
-        format!("{}/{}", fmt_time(t), fmt_time(duration))
+        format!("{}/{}{extra}", fmt_time(t), fmt_time(duration))
     };
     let flag = if paused { "⏸" } else { "▶" };
 

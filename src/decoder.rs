@@ -935,7 +935,7 @@ fn decode_loop(
     Ok(())
 }
 
-fn build_rgb_frame(rgb: &VideoFrame, pts: f64, serial: i32) -> RgbFrame {
+pub(crate) fn build_rgb_frame(rgb: &VideoFrame, pts: f64, serial: i32) -> RgbFrame {
     let stride = rgb.stride(0);
     let w = rgb.width() as usize;
     let h = rgb.height() as usize;

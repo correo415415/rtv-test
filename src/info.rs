@@ -246,10 +246,13 @@ fn render(
     let _ = writeln!(o, "\n{}", h(&format!("Subtitles ({})", subs.len())));
     for (i, s) in subs.iter().enumerate() {
         let codec = codec_name(s.parameters().id());
-        let kind = if crate::tracks::is_text_sub_codec(s.parameters().id()) {
+        let id = s.parameters().id();
+        let kind = if crate::tracks::is_text_sub_codec(id) {
             ""
+        } else if crate::tracks::is_bitmap_sub_codec(id) {
+            "  [bitmap: drawn into the picture]"
         } else {
-            "  [bitmap: can't be rendered in a terminal]"
+            "  [unsupported]"
         };
         let _ = writeln!(o, "  #{} {}{}{}", i + 1, b(&codec), stream_tags(s), kind);
     }

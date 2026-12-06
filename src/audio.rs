@@ -30,12 +30,12 @@ use ffmpeg::software::resampling::context::Context as SwrCtx;
 use ffmpeg::util::frame::audio::Audio as AudioFrame;
 use ffmpeg::{ChannelLayout, ChannelLayoutMask};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::audio_backend::AudioChunk;
+use crate::audio_backend::{AudioChunk, SinkCtl};
 #[cfg(feature = "cpal-audio")]
 use crate::audio_backend::SinkFeeder;
 use crate::clock::FfClock;
@@ -57,7 +57,8 @@ pub struct AudioHandle {
     /// the player opens it with `open_gate()` when the first video
     /// frame is shown.
     gate: Arc<AtomicBool>,
-    volume: Arc<AtomicU8>,
+    /// Volume / speed / offset, read live by the sink.
+    ctl: Arc<SinkCtl>,
     msg_tx: Sender<AudioMsg>,
     pub clock: Arc<FfClock>,
     pub has_audio: bool,
@@ -86,7 +87,20 @@ enum SinkRuntime {
 impl AudioHandle {
     pub fn set_volume(&self, v: i32) {
         let clamped = v.clamp(0, 200) as u8;
-        self.volume.store(clamped, Ordering::Relaxed);
+        self.ctl.volume.store(clamped, Ordering::Relaxed);
+    }
+
+    /// Playback speed: the sink time-stretches (WSOLA, same pitch).
+    /// Call together with `MasterClock::set_speed`.
+    pub fn set_speed(&self, speed: f64) {
+        self.ctl.set_speed(speed);
+    }
+
+    /// Audio offset in ms (positive = audio later than the picture).
+    /// Takes effect on the next sink callback: the clock the video
+    /// follows moves, the sound doesn't.
+    pub fn set_offset_ms(&self, ms: i32) {
+        self.ctl.set_offset_ms(ms);
     }
 
     /// Opens the startup gate: the sink begins emitting real audio
@@ -116,6 +130,10 @@ impl AudioHandle {
         // DROP the last seek of a burst (→→→←←) and leave the audio
         // landed at a different target than the video — a constant
         // ±5 s A/V offset after the burst.
+        // Audio offset: the clock reads `heard + offset`, so landing
+        // the clock at `target` means the sound starts at
+        // `target - offset`.
+        let target_secs = (target_secs - self.ctl.offset()).max(0.0);
         let _ = self.msg_tx.send(AudioMsg::Seek {
             target_secs,
             serial,
@@ -128,6 +146,7 @@ impl AudioHandle {
     /// ring get muted and never touch the clock.
     pub fn switch_track(&self, stream_index: usize, at_secs: f64) {
         let serial = self.clock.current_serial();
+        let at_secs = (at_secs - self.ctl.offset()).max(0.0);
         let _ = self.msg_tx.send(AudioMsg::Switch {
             stream_index,
             at_secs,
@@ -346,7 +365,7 @@ pub fn spawn<P: AsRef<Path>>(
     // the ring or anchoring the clock) until the player opens it
     // when the first video frame is shown.
     let gate = Arc::new(AtomicBool::new(false));
-    let volume = Arc::new(AtomicU8::new(100));
+    let ctl = SinkCtl::new();
     let (msg_tx, msg_rx) = unbounded::<AudioMsg>();
 
     let decoder_join = {
@@ -379,7 +398,7 @@ pub fn spawn<P: AsRef<Path>>(
                 stop.clone(),
                 gate.clone(),
                 clock.clone(),
-                volume.clone(),
+                ctl.clone(),
                 samples_rx,
                 out_sample_rate,
                 out_channels,
@@ -420,7 +439,7 @@ pub fn spawn<P: AsRef<Path>>(
                 stop.clone(),
                 gate.clone(),
                 clock.clone(),
-                volume.clone(),
+                ctl.clone(),
                 samples_rx,
             );
             (Some(SinkRuntime::Pulse(rt)), "pulse")
@@ -432,7 +451,7 @@ pub fn spawn<P: AsRef<Path>>(
     Ok(AudioHandle {
         stop,
         gate,
-        volume,
+        ctl,
         msg_tx,
         clock,
         has_audio,
@@ -451,7 +470,7 @@ fn no_audio(clock: Arc<FfClock>) -> AudioHandle {
     AudioHandle {
         stop,
         gate: Arc::new(AtomicBool::new(true)),
-        volume: Arc::new(AtomicU8::new(100)),
+        ctl: SinkCtl::new(),
         msg_tx,
         clock,
         has_audio: false,

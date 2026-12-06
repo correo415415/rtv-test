@@ -241,6 +241,124 @@ fn in_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|d| !d.as_os_str().is_empty() && d.join(&exe).is_file())
 }
 
+/// Media file extensions picked up when a FOLDER is given.
+const MEDIA_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts", "flv", "wmv", "mpg", "mpeg", "ogv",
+    "3gp", "mp3", "flac", "ogg", "opus", "m4a", "wav", "aac", "wma",
+];
+
+/// Expands the command-line inputs into playlist entries:
+///   * a folder → its media files (by extension, natural order;
+///     not recursive);
+///   * a YouTube playlist page (`/playlist?list=…`, or a `list=`
+///     URL without a video id) → its videos, via
+///     `yt-dlp --flat-playlist` (fast: no per-video resolution — each
+///     entry is resolved when its turn comes);
+///   * anything else as is.
+///
+/// Returns the entries plus warnings for inputs that expanded to
+/// nothing (empty folder, failed playlist).
+pub fn expand_inputs(args: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warns = Vec::new();
+    for a in args {
+        let p = Path::new(a);
+        if !is_url(a) && p.is_dir() {
+            let mut files: Vec<String> = std::fs::read_dir(p)
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|f| {
+                            f.is_file()
+                                && f.extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| MEDIA_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+                        })
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            files.sort_by(|x, y| natural_cmp(x, y));
+            if files.is_empty() {
+                warns.push(format!("rtv: no media files in folder {a}"));
+            }
+            out.extend(files);
+        } else if is_url(a) && is_playlist_url(a) {
+            match ytdl_playlist(a) {
+                Ok(v) if !v.is_empty() => out.extend(v),
+                Ok(_) => warns.push(format!("rtv: empty playlist {a}")),
+                Err(e) => warns.push(format!("rtv: couldn't expand playlist {a}: {e:#}")),
+            }
+        } else {
+            out.push(a.clone());
+        }
+    }
+    (out, warns)
+}
+
+/// YouTube playlist URL (not a single video inside a playlist).
+fn is_playlist_url(url: &str) -> bool {
+    let Some(host) = host_of(url) else { return false };
+    let yt = host == "youtube.com" || host.ends_with(".youtube.com");
+    yt && (url.contains("/playlist?") || (url.contains("list=") && !url.contains("v=")))
+}
+
+/// Natural ordering ("ep2" < "ep10"), case-insensitive.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, _) => return std::cmp::Ordering::Less,
+            (_, None) => return std::cmp::Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = ai.peek().copied().filter(char::is_ascii_digit) {
+                    na.push(c);
+                    ai.next();
+                }
+                let mut nb = String::new();
+                while let Some(c) = bi.peek().copied().filter(char::is_ascii_digit) {
+                    nb.push(c);
+                    bi.next();
+                }
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let o = x.to_lowercase().cmp(y.to_lowercase());
+                if o != std::cmp::Ordering::Equal {
+                    return o;
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
+/// Video URLs of a playlist page (`yt-dlp --flat-playlist`).
+fn ytdl_playlist(url: &str) -> Result<Vec<String>> {
+    eprintln!("[rtv] reading playlist with yt-dlp…");
+    let out = ytdlp_command()
+        .args(["--no-warnings", "--flat-playlist", "--socket-timeout", "20", "--print", "url", "--", url])
+        .output()
+        .map_err(|e| anyhow!("couldn't run yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("{}", err.lines().last().unwrap_or("yt-dlp failed")));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| is_url(l))
+        .map(str::to_string)
+        .collect())
+}
+
 /// Locate the yt-dlp executable. Order (freshest first, fallback
 /// last): $RTV_YTDLP → PATH → bundled next to the rtv executable.
 fn ytdlp_command() -> Command {
@@ -343,6 +461,27 @@ fn parse_ytdl_output(out: &str) -> Result<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_inputs() {
+        assert!(is_playlist_url("https://www.youtube.com/playlist?list=PL123"));
+        assert!(!is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123"));
+        assert!(!is_playlist_url("https://vimeo.com/playlist?list=1"));
+        let mut v = vec!["ep10.mkv", "Ep2.mkv", "ep1.mkv", "a.mkv"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, ["a.mkv", "ep1.mkv", "Ep2.mkv", "ep10.mkv"]);
+        let d = std::env::temp_dir().join(format!("rtv-pl-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["b2.mp4", "b10.mkv", "notes.txt", "a.MP3"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let (e, w) = expand_inputs(&[d.to_string_lossy().into_owned(), "x.mp4".into()]);
+        let names: Vec<_> =
+            e.iter().map(|p| Path::new(p).file_name().unwrap().to_str().unwrap().to_string()).collect();
+        assert_eq!(names, ["a.MP3", "b2.mp4", "b10.mkv", "x.mp4"]);
+        assert!(w.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn url_detection() {
