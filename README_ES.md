@@ -60,7 +60,7 @@ La comparativa de abajo está verificada contra el código fuente real de mpv
 | Transporte kitty graphics | shm en local; base64 crudo por ssh (sin compresión) | shm en local; **zlib `o=z`** por ssh (~10× menos tráfico que el base64 crudo) |
 | Overhead del protocolo kitty | `q=2`, chunking `m=1` (igual que rtv) | `q=2`, chunking `m=1` |
 | Detección de tamaño de celda | solo `ioctl(TIOCGWINSZ)` — sin info de píxeles por ssh | `ioctl` + sondeo CSI `16t`/`14t` — resolución completa también por ssh |
-| Dithering sixel | libsixel, paleta dinámica por histograma por frame | paleta fija 6×7×6 + Bayer ordenado (más barato por frame) |
+| Dithering sixel | libsixel, paleta dinámica por histograma por frame | paleta por escena con median cut (solo se rehace en cambios de escena) + Bayer ordenado |
 | Binario (stripped) | ~40 MB | ~1.1 MB (FFmpeg dinámico) |
 | Reloj maestro | audio (libmpv) | audio (cpal), o monotónico sin audio |
 | Resolución de render | fija por vo | adaptativa al tamaño real de celda |
@@ -97,12 +97,16 @@ puede verse mejor en algunos contenidos a cambio de más CPU.
   ~1 ms (espera inter-frame interrumpible por eventos + reescalado inmediato
   del frame en pantalla), y el decoder reajusta `sws_scale` sin drenar su
   colchón de pre-decode ni perder el sync.
-- **Cinco backends de render** con auto-detección: Kitty graphics protocol
-  (píxeles reales comprimidos con zlib; Kitty/Ghostty/WezTerm), **iTerm2
-  inline images** (OSC 1337, BMP en memoria — también vía ssh con
-  `LC_TERMINAL`), **Sixel** real (paleta fija 6×7×6 + dithering Bayer
-  ordenado + RLE; mlterm/foot/contour/xterm `-ti vt340`), half-blocks
-  truecolor (`▀`, 2 px por celda) y ASCII.
+- **Seis backends de render** con auto-detección (primero por variables
+  de entorno; a los terminales que estas no identifican — por ssh, en un
+  contenedor — se les pregunta directamente con una consulta kitty
+  graphics + DA1): Kitty graphics protocol (píxeles reales comprimidos con
+  zlib; Kitty/Ghostty/WezTerm), **iTerm2 inline images** (OSC 1337, BMP en
+  memoria — también vía ssh con `LC_TERMINAL`), **Sixel** real (paleta por
+  escena con median cut + dithering Bayer ordenado + RLE;
+  mlterm/foot/contour/xterm `-ti vt340`), half-blocks truecolor (`▀`, 2 px
+  por celda), **braille** truecolor (`⣿`, 2×4 puntos por celda, dos colores
+  por celda) y ASCII.
 - **También una GUI de ventana**: `rtv --gui vídeo.mp4` abre una ventana
   nativa (winit + wgpu + egui) con el mismo núcleo de reproducción que el
   terminal — mismos relojes, mismo motor de sync, mismo protocolo de
@@ -275,7 +279,7 @@ rtv película.mkv --audio-file comentario_del_director.m4a
 |---|---|
 | `--gui` | Abre en ventana nativa (winit + wgpu + egui) en vez del terminal — mismo motor de reproducción, HUD en pantalla con barra de progreso clicable y pantalla completa |
 | `--info` | NO reproduce: imprime la información del fichero — nombre, tamaño, fecha, formato, duración, bitrate, metadatos, pista de vídeo (codec, resolución + calidad `1080p/4K…`, fps), todas las pistas de audio (codec, canales, Hz, idioma) y de subtítulos (idioma, texto/bitmap), y capítulos. Salida pipeable (sin ANSI si stdout no es un terminal) |
-| `--backend <kitty\|iterm2\|sixel\|blocks\|ascii>` | Fuerza un backend (por defecto se auto-detecta) |
+| `--backend <kitty\|iterm2\|sixel\|blocks\|braille\|ascii>` | Fuerza un backend (por defecto se auto-detecta) |
 | `--scale <0.1..1.0>` | Limita la resolución de render. Útil en terminales 4K donde el decode software no da abasto |
 | `--loop-video` | Reinicia al llegar al final |
 | `--stats` | Telemetría en el HUD: backend, resolución, tamaño de celda, FPS mostrados/decodificados y drops (sin el flag el HUD es limpio: transporte + volumen) |
@@ -289,7 +293,30 @@ rtv película.mkv --audio-file comentario_del_director.m4a
 | `--ytdl` | Fuerza la resolución con yt-dlp para CUALQUIER URL (los sitios grandes —YouTube, Twitch, Vimeo, Dailymotion— se detectan solos, sin flag) |
 | `--ytdl-format <FMT>` | Formato que se pide a yt-dlp (su sintaxis `-f`). Default `bv*[height<=?1080]+ba/b`: mejor vídeo ≤1080p + mejor audio en streams separados (doble input), con fallback a muxed. `b` fuerza muxed (una sola conexión) |
 | `--audio-file <fichero\|URL>` | Reproduce el AUDIO desde otro fichero/URL (doble input), como el `--audio-file` de mpv. Prioridad sobre el audio separado de yt-dlp |
+| `--chat` | Canales de Twitch en directo (`twitch.tv/<canal>`): muestra el chat en un panel lateral (IRC anónimo de solo lectura; se eliminan los caracteres de control para que el chat nunca pueda inyectar secuencias de escape). `c` lo muestra/oculta |
 | `--verbose` | Deja los logs de FFmpeg en stderr (debugging) y lista los hwaccels compilados |
+
+### Fichero de configuración
+
+Las opciones por defecto pueden ir en `~/.config/rtv/config.toml`
+(`$XDG_CONFIG_HOME/rtv/config.toml`; Windows: `%APPDATA%\rtv\config.toml`;
+otra ruta con `RTV_CONFIG=ruta`, ninguna con `RTV_CONFIG=none`). Las claves
+son los nombres largos de las opciones; la línea de comandos siempre manda:
+
+```toml
+backend = "kitty"
+scale = 0.8
+hwdec = "none"
+alang = "spa"
+slang = "spa"
+chat = true
+ytdl-format = "bv*[height<=?720]+ba/b"
+```
+
+Claves aceptadas: `backend`, `scale`, `loop-video`, `stats`, `no-audio`,
+`audio-backend`, `hwdec`, `alang`, `slang`, `ytdl`, `ytdl-format`,
+`chat`, `verbose` (y `gui` en builds con GUI). Las claves desconocidas y
+los valores incorrectos se avisan como warnings; nunca impiden reproducir.
 
 ### Comparativa de backends (calidad / velocidad)
 
@@ -301,8 +328,9 @@ Medido con `tests/bench_backends.py` (testsrc2 1280×720@30, pty 100×30,
 | `kitty` local | píxeles reales (la mejor) | **0,06** (shm `t=s`) | ~40 % | kitty en Linux o macOS local |
 | `kitty`  | píxeles reales (la mejor) | 129 (zlib `o=z`) | 69 % | Kitty, Ghostty, WezTerm (y vía ssh) |
 | `iterm2` | píxeles reales | 1331 | 40 % | iTerm2 (y vía ssh con `LC_TERMINAL`) |
-| `sixel`  | píxeles, paleta 252 colores + dithering | 178 | 91 % | mlterm, foot, contour, xterm `-ti vt340` |
+| `sixel`  | píxeles, paleta por escena de 255 colores + dithering | 82 | 39 % | mlterm, foot, contour, xterm `-ti vt340` |
 | `blocks` | 1×2 px/celda (`▀` truecolor) | 32 | 20 % | cualquier terminal truecolor |
+| `braille` | 2×4 puntos/celda, 2 colores por celda | 13 | 8 % | cualquier terminal truecolor con fuente con braille |
 | `ascii`  | 1×2 px/celda, sin color fino | 2 | 18 % | cualquier cosa |
 
 Lecturas rápidas:
@@ -327,10 +355,17 @@ Lecturas rápidas:
 - **blocks** es el fallback universal: funciona en cualquier terminal
   truecolor (Windows Terminal, gnome-terminal, alacritty, konsole…)
   con un coste mínimo.
-- **sixel** re-codifica la imagen entera cada frame y el dithering es
-  caro: es el backend más intensivo en CPU. La paleta fija + Bayer de
-  rtv es más barata por frame que la paleta dinámica de libsixel que
-  usa mpv, a cambio de colores algo menos fieles en ciertos contenidos.
+- **sixel** re-codifica la imagen entera cada frame: es el backend más
+  intensivo en CPU. La paleta se construye por escena (median cut sobre un
+  histograma grueso, que solo se rehace cuando los colores cambian mucho,
+  para que no parpadee) y los píxeles se mapean con una tabla perezosa;
+  frente al antiguo cubo fijo 6×7×6 reduce los bytes a la mitad en
+  testsrc2 (82 vs 177 KB/frame) con menos CPU y degradados visiblemente
+  más suaves. `RTV_SIXEL_PALETTE=fixed` recupera el cubo fijo.
+- **braille** empaqueta 2×4 puntos por celda con un par de colores
+  (primer plano/fondo) por celda (los puntos reparten los píxeles de la
+  celda por luminancia): 4× el detalle de `blocks` en bordes y texto de la
+  imagen, al mismo coste (el diff por celda entre frames vale para ambos).
 
 ### Decode por hardware (`--hwdec`)
 
@@ -380,6 +415,10 @@ H.264 en la misma máquina vaya por GPU.
 | `↑` / `↓` | Volumen ±5 (0–200 %) |
 | `a` / `#` (`A` = atrás) | Cicla la pista de AUDIO en caliente, sin cortar el playback (el HUD muestra la pista con un OSD de ~2.5 s) |
 | `j` (`J` = atrás) | Cicla subtítulos: off → [externa `--sub`] → pistas embebidas → off |
+| `l` / `Fin` | Directo: vuelve al borde del directo |
+| `v` / `V` | Directo: baja / sube la calidad (el DVR cambia de variante en el siguiente fragmento; también baja sola si los fragmentos llegan más lentos que el tiempo real — `RTV_ABR=0` lo desactiva) |
+| `c` | Muestra / oculta el panel del chat de Twitch (con `--chat`) |
+| `?` / `F1` | Muestra / oculta la ayuda de teclas (terminal y GUI) |
 | `q` / `Esc` / `Ctrl+C` | Salir |
 | 🖱️ Click / arrastre en la barra del HUD | Salta a esa posición del vídeo (seek proporcional; arrastrar hace scrubbing) |
 
@@ -455,8 +494,8 @@ Piezas clave:
   mismo núcleo `playback`: subida de texturas, HUD en pantalla con barra
   de progreso clicable y con scrubbing, timestamps al pasar el ratón,
   pantalla completa y controles con auto-ocultado.
-- **`renderer.rs`** — los cinco backends de terminal (kitty, iTerm2,
-  Sixel, halfblocks, ascii). Todos recortan a los límites reales del
+- **`renderer.rs`** — los seis backends de terminal (kitty, iTerm2,
+  Sixel, halfblocks, braille, ascii). Todos recortan a los límites reales del
   área de vídeo, de modo que un frame con dimensiones desfasadas (resize
   en vuelo) nunca desborda la pantalla.
 - **`subs.rs`** — subtítulos softsub: parsers SRT/ASS puros en Rust para
@@ -467,6 +506,29 @@ Piezas clave:
 - **`terminfo.rs`** — sondeo del tamaño de celda (CSI `16t`/`14t`) con
   timeout de 20 ms y lista blanca de terminales que responden; heurística
   8×16 para el resto. En Windows nunca se sondea.
+- **`audio_backend.rs`** — los sinks de audio: el `SinkFeeder` común
+  (filtrado por serial, gate de arranque, volumen, EMA de latencia,
+  limitador de ritmo, actualización del reloj de audio) y un backend
+  PulseAudio cargado en tiempo de ejecución con `dlopen` (sin dependencia
+  al enlazar; el predeterminado en Termux).
+- **`source.rs`** — clasifica la entrada (fichero local, URL directa,
+  página vía yt-dlp, Twitch nativo) y `open()` con opciones de red.
+- **`hls.rs`** / **`twitch.rs`** — elección de variante HLS y ajustes del
+  demuxer; resolvedor nativo de Twitch (token GQL + usher) que evita
+  yt-dlp para canales y VODs.
+- **`hlsdvr.rs`** — DVR local para HLS en directo: descarga los
+  fragmentos en paralelo según se publican —incluidos los de prefetch de
+  baja latencia de Twitch, que se *sirven en streaming* al demuxer
+  mientras llegan— y sirve una playlist creciente por loopback; da seek
+  dentro de la ventana recibida, reproducción sin tirones, detección de
+  anuncios, cambio de calidad en caliente y medida real de latencia
+  (`--stats`). Un catch-up vuelve a saltar hacia delante tras un parón
+  para que la latencia no se acumule (medido en Twitch: ~2-3 s respecto
+  al emisor).
+- **`chat.rs`** — chat de Twitch por IRC anónimo (`--chat`).
+- **`rotation.rs`** — aplica la matriz de rotación / tag `rotate` de los
+  vídeos de móvil.
+- **`info.rs`** — el informe de `--info`.
 
 ## Estructura del repo
 
@@ -479,18 +541,27 @@ rtv/
 ├── todo.md                  # notas de trabajo y plan de las tareas
 ├── src/
 │   ├── main.rs              # CLI, init de FFmpeg, silenciado de logs
+│   ├── config.rs            # valores por defecto de ~/.config/rtv/config.toml
 │   ├── playback.rs          # núcleo compartido (pipeline+relojes+planificador)
 │   ├── player.rs            # frontend de terminal: loop principal y sync
 │   ├── gui.rs               # frontend de ventana (winit+wgpu+egui)
 │   ├── decoder.rs           # hilo de vídeo
 │   ├── hwdec.rs             # decode por hardware (unsafe FFmpeg aislado)
-│   ├── audio.rs             # hilo de audio + sink cpal
+│   ├── audio.rs             # hilo de audio + elección de backend
+│   ├── audio_backend.rs     # feeder común de los sinks + PulseAudio (dlopen)
 │   ├── clock.rs             # relojes ffplay-style
 │   ├── renderer.rs          # backends de render + HUD
 │   ├── subs.rs              # subtítulos softsub SRT/ASS (externos y embebidos)
 │   ├── tracks.rs            # inventario de pistas + selección --aid/--alang/--sid/--slang
 │   ├── terminfo.rs          # detección del tamaño de celda
-│   └── input.rs             # eventos de teclado/resize
+│   ├── input.rs             # eventos de teclado/resize
+│   ├── source.rs            # clasificación de la entrada + open() de red
+│   ├── hls.rs               # elección de variante HLS + opciones del demuxer
+│   ├── hlsdvr.rs            # proxy DVR local para HLS en directo
+│   ├── twitch.rs            # resolvedor nativo de Twitch
+│   ├── chat.rs              # chat de Twitch (IRC anónimo)
+│   ├── rotation.rs          # rotación por matriz de display
+│   └── info.rs              # informe --info
 └── tests/
     ├── integration_sync.py       # sync A/V + seeks, en pty real
     ├── integration_resize.py     # tormenta de resizes + seeks + pausa
@@ -499,6 +570,7 @@ rtv/
     ├── integration_hwdec.py      # --hwdec: fallback transparente y CLI
     ├── integration_backends_subs.py # Sixel/iTerm2 reales + subs SRT/ASS/embebidos
     ├── integration_tracks.py     # cambio de pista audio/subs en runtime + CLI
+    ├── integration_live_hls.py   # directo HLS contra un origen local falso: anuncio, fragmento lento, corte del origen, seek ←
     └── stress_exit_hang.py       # salida limpia bajo decode saturado (HEVC)
 ```
 
@@ -516,7 +588,15 @@ python3 tests/integration_resize.py     video.mp4 [ascii|blocks]
 python3 tests/integration_resize_ux.py  video.mp4
 python3 tests/integration_grow_quality.py video.mp4
 python3 tests/integration_hwdec.py      video.mp4
+python3 tests/integration_live_hls.py   target/release/rtv [--no-audio]
+python3 tests/run_all.py                # todo, con fixtures generados
 ```
+
+`integration_live_hls.py` no necesita internet: un servidor HTTP local
+publica una playlist en directo deslizante a ritmo real con un corte
+publicitario (discontinuidad + SCTE-35), un fragmento servido más lento
+que tiempo real, un origen que deja de actualizarse 4 s y después un seek
+← que cruza el anuncio.
 
 Verifican, entre otras cosas: |avdiff| en régimen y tras cada seek, latencia
 del primer frame post-seek, supervivencia a tormentas de 60+ resizes con
@@ -540,12 +620,28 @@ Hecho:
 - [x] Barra de progreso clicable con ratón (HUD de terminal y GUI)
 - [x] GUI de ventana (`--gui`, winit + wgpu + egui) compartiendo el mismo
       núcleo de reproducción que el terminal
+- [x] Directos HLS de baja latencia: DVR en streaming, catch-up, tecla de
+      ir al directo, cambio de calidad y panel de chat de Twitch
 
 - [x] Benchmark de estrés de decode por hardware (`tests/stress_hwdec_bench.py`):
       compara `--hwdec auto` vs `--hwdec none` (mide la ganancia real de CPU
       cuando detecta una GPU, se degrada a una verificación de consistencia cuando
       no la detecta) y se enfrenta contra `mpv --vo=tct` cuando mpv está en el
       PATH
+- [x] Backend braille, paleta Sixel por escena, detección del protocolo
+      preguntando al terminal
+- [x] Ayuda de teclas (`?`) y fichero de configuración
+      (`~/.config/rtv/config.toml`)
+- [x] Test de directo HLS sin internet contra un origen falso (anuncios,
+      fragmentos lentos, cortes del origen, seeks que cruzan un anuncio)
+
+Siguiente:
+
+- [ ] Catch-up del directo acelerando (1.05×) en vez de saltar — necesita
+      time-stretch del audio (el mismo trabajo que un control de velocidad)
+- [ ] GUI: escalado/YUV→RGB en la GPU
+- [ ] Migrar a `ffmpeg-the-third` 6 + FFmpeg 8.1 (compatibilidad ya
+      comprobada: un cambio de API en los rects de subtítulos)
 
 ## Licencia
 

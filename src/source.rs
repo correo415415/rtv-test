@@ -144,6 +144,9 @@ pub fn resolve(arg: &str, force_ytdl: bool, ytdl_format: &str) -> Result<MediaSo
 /// options (reconnect on drops, connection timeout). Drop-in
 /// replacement for `ffmpeg::format::input` across all of rtv's
 /// demuxers.
+// bindgen types FFmpeg's #define flags as i32 or u32 depending on the
+// FFmpeg/bindgen version and platform: the cast is needed elsewhere.
+#[allow(clippy::unnecessary_cast)]
 pub fn open(media: &Path) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
     let s = media.to_string_lossy();
     if is_url(&s) {
@@ -158,7 +161,7 @@ pub fn open(media: &Path) -> Result<ffmpeg::format::context::Input, ffmpeg::Erro
         // edge, persistent connection between fragments, patience with
         // slow playlists. See hls.rs.
         if crate::hls::is_hls_url(&s) {
-            crate::hls::open_opts(&mut opts);
+            crate::hls::open_opts(&mut opts, crate::hlsdvr::is_local_url(&s));
         }
         let input = ffmpeg::format::input_with_dictionary(media, opts)?;
         // Live HLS: the hls demuxer flags the context UNSEEKABLE

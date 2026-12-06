@@ -2,7 +2,8 @@
 """Integration test: Sixel/iTerm2 backends and softsub subtitles.
 
 Validates over a real PTY:
-  1. sixel  — DCS `ESC P 0;1;0 q` per frame, full 6×7×6 palette,
+  1. sixel  — DCS `ESC P 0;1;0 q` per frame, per-scene palette (and the
+     fixed 6×7×6 cube with RTV_SIXEL_PALETTE=fixed),
               only protocol-valid characters, closing ST.
   2. iterm2 — OSC 1337 File= per frame, decodable base64 BMP with a
               coherent header (size == real len), dims in cells.
@@ -32,13 +33,14 @@ import time
 RTV = sys.argv[1] if len(sys.argv) > 1 else "./target/release/rtv"
 
 
-def run(args, secs=6, cols=100, rows=30):
+def run(args, secs=6, cols=100, rows=30, env=None):
     """Runs rtv in a PTY, captures `secs` of output and exits with 'q'
     (retried: with massive output a single keypress can get lost in
     the PTY buffer)."""
     m, s = pty.openpty()
     fcntl.ioctl(s, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 800, 480))
-    p = subprocess.Popen([RTV] + args, stdin=s, stdout=s, stderr=subprocess.DEVNULL)
+    p = subprocess.Popen([RTV] + args, stdin=s, stdout=s, stderr=subprocess.DEVNULL,
+                         env=dict(os.environ, **(env or {})))
     os.close(s)
     buf = bytearray()
     t0 = time.time()
@@ -118,7 +120,21 @@ def main():
         body = out[i + 8:j] if i >= 0 and j > i else b""
         check("only protocol-valid chars",
               bool(re.fullmatch(rb'["#;0-9!$\-\?-~]*', body)))
-        check("full palette (reg 0 and 251)",
+        # Per-scene palette: registers 0..n-1 defined in order (n ≤ 255),
+        # and every register the pixel data selects is one of them.
+        defined = [int(x) for x in re.findall(rb"#(\d+);2;\d+;\d+;\d+", body)]
+        used = {int(x) for x in re.findall(rb"#(\d+)(?![;\d])", body)}
+        check("adaptive palette (0..n-1, n ≤ 255)",
+              defined == list(range(len(defined))) and 2 <= len(defined) <= 255,
+              f"{len(defined)} registers")
+        check("pixels only use defined registers",
+              bool(used) and used <= set(defined), f"{len(used)} used")
+        out, rc = run([video, "--backend", "sixel", "--no-audio"], secs=3,
+                      env={"RTV_SIXEL_PALETTE": "fixed"})
+        i = out.find(b"\x1bP0;1;0q")
+        j = out.find(b"\x1b\\", i)
+        body = out[i + 8:j] if i >= 0 and j > i else b""
+        check("RTV_SIXEL_PALETTE=fixed: full cube (reg 0 and 251)",
               b"#0;2;0;0;0" in body and b"#251;2;100;100;100" in body)
 
         print("== 2) backend iterm2 ==")

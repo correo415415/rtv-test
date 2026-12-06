@@ -1,24 +1,24 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Instala paquetes de Termux ROTANDO de mirror hasta que uno funcione.
+# Installs Termux packages ROTATING mirrors until one works.
 #
-#   sh scripts/termux-pkg.sh paquete1 paquete2 ...
+#   sh scripts/termux-pkg.sh package1 package2 ...
 #
-# Por qué existe: `pkg` elige un mirror ALEATORIO y los mirrors se
-# desincronizan a menudo — dos modos de fallo reales vistos en CI:
-#   a) "File has unexpected size ... Mirror sync in progress?" (índice
-#      y .deb de versiones distintas)  → exit 100 del apt update
+# Why it exists: `pkg` picks a RANDOM mirror and mirrors fall out of
+# sync often — two real failure modes seen in CI:
+#   a) "File has unexpected size ... Mirror sync in progress?" (index
+#      and .deb from different versions)  → apt update exits 100
 #   b) "ncurses-ui-libs : Depends: ncurses (= X) but Y is to be
-#      installed" → el propio mirror principal a MEDIO sincronizar
-#      publica un índice inconsistente y el install revienta
-# En ambos casos la cura es la misma: probar OTRO mirror (cada uno
-# sincroniza en momentos distintos, siempre hay alguno consistente).
+#      installed" → the main mirror itself, HALFWAY through a sync,
+#      publishes an inconsistent index and the install blows up
+# Same cure in both cases: try ANOTHER mirror (each one syncs at
+# different times, there's always a consistent one).
 set -u
 
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 
-# Mirrors oficiales (lista de termux-tools), ordenados: primario,
-# CDN Cloudflare, y espejos independientes en regiones distintas
-# (cuanto más repartidos, menos probable que TODOS estén a medio sync).
+# Official mirrors (termux-tools list), in order: primary, Cloudflare
+# CDN, and independent mirrors in different regions (the more spread
+# out, the less likely that ALL of them are mid-sync).
 MIRRORS="
 https://packages.termux.dev/apt/termux-main
 https://packages-cf.termux.dev/apt/termux-main
@@ -30,27 +30,27 @@ https://mirror.csclub.uwaterloo.ca/termux/termux-main
 https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main
 "
 
-# Sin chosen_mirrors `pkg`/apt respetan sources.list tal cual (con él,
-# pkg re-sortea un mirror aleatorio cada pocas horas y pisa lo nuestro).
+# Without chosen_mirrors `pkg`/apt honour sources.list as is (with it,
+# pkg re-draws a random mirror every few hours and overwrites ours).
 rm -f "$PREFIX/etc/termux/chosen_mirrors" 2>/dev/null || true
 
 for m in $MIRRORS; do
-    echo "==> probando mirror: $m"
+    echo "==> trying mirror: $m"
     if ! echo "deb $m stable main" > "$PREFIX/etc/apt/sources.list" 2>/dev/null; then
-        # Sin permiso de escritura (raro): al menos intentar con el actual.
-        echo "    (no puedo escribir sources.list; uso el mirror ya configurado)"
+        # No write permission (rare): at least try the current one.
+        echo "    (can't write sources.list; using the mirror already configured)"
     fi
     if ! apt-get update -y; then
-        echo "==> apt update falló con $m — siguiente mirror"
+        echo "==> apt update failed with $m — next mirror"
         continue
     fi
     if apt-get install -y -o Dpkg::Options::=--force-confnew "$@"; then
-        echo "==> OK: paquetes instalados desde $m"
+        echo "==> OK: packages installed from $m"
         exit 0
     fi
-    echo "==> install falló con $m (¿índice inconsistente?) — siguiente mirror"
+    echo "==> install failed with $m (inconsistent index?) — next mirror"
 done
 
-echo "Ningún mirror de Termux sirvió ahora mismo. Reintenta en unos" >&2
-echo "minutos o elige mirror a mano con 'termux-change-repo'." >&2
+echo "No Termux mirror worked right now. Retry in a few minutes" >&2
+echo "or pick a mirror by hand with 'termux-change-repo'." >&2
 exit 1

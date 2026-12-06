@@ -46,13 +46,177 @@ pub fn is_hls_url(s: &str) -> bool {
     p.ends_with(".m3u8") || p.ends_with(".m3u")
 }
 
+/// Back-off (µs) for seeks on LIVE HLS. libavformat's hls demuxer
+/// ignores the seek direction: it opens the fragment holding the
+/// target and discards packets until the first keyframe whose DTS
+/// is >= target. So a plain seek lands up to one GOP AFTER the target
+/// (and a seek to a keyframe's own PTS can skip it when B-frames put
+/// its DTS before the PTS). Seeking to `target - back-off` instead
+/// lands on a keyframe at or before the target for any GOP up to
+/// this length (Twitch: 2 s); callers then trim/drop up to the
+/// exact target where they need to.
+pub const LIVE_SEEK_BACKOFF_US: i64 = 2_500_000;
+
+/// Seek a LIVE hls context so it lands on a keyframe at or before
+/// `ts` (AV_TIME_BASE µs). Tries decreasing back-offs: near the start
+/// of the window the full back-off falls before the first fragment
+/// and the demuxer answers EIO (cheap, no I/O), and retrying at `ts`
+/// itself would skip the very first keyframe (its DTS < PTS) and land
+/// a whole GOP later.
+pub fn seek_live_backoff(
+    ictx: &mut ffmpeg::format::context::Input,
+    ts: i64,
+) -> Result<(), ffmpeg::Error> {
+    let mut last = Ok(());
+    // Failed attempts are free (rejected before any I/O), so step
+    // finely: the first success is the earliest reachable point.
+    // Known limit: the window's FIRST GOP is unreachable — the demuxer
+    // refuses anything before its first packet's DTS and then skips
+    // that first keyframe (DTS < PTS), landing on the second one.
+    for back in [LIVE_SEEK_BACKOFF_US, 2_000_000, 1_500_000, 1_000_000, 500_000, 250_000, 0] {
+        let t = ts - back;
+        last = ictx.seek(t, ..=t);
+        if last.is_ok() {
+            return last;
+        }
+    }
+    last
+}
+
+/// Post-seek packet filter for LIVE hls with discontinuities (ads).
+///
+/// libav's hls demuxer picks the seek fragment by adding EXTINF
+/// durations from the first PTS, and then discards packets until the
+/// first (key) one whose REAL DTS ≥ the requested point. Once the
+/// window holds a discontinuity both halves lie: the summed position
+/// is off by the ad's shift, and an ad's timeline (PTS 5000 vs 30)
+/// passes any "≥ target" test — the audio landed INSIDE the ad while
+/// the video landed on content (tests/integration_live_hls.py: ←
+/// after an ad = audio replaying the ad, picture frozen for 6 s).
+///
+/// After a live seek to `target` this drops every packet whose PTS is
+/// outside [target − 10 s, target + 10 s] — another timeline, or the
+/// wrong side of the window — until one inside shows up (a keyframe
+/// for video, so the decoder restarts cleanly). Reading the DVR
+/// forward is local and fast. Valve: after 3000 dropped packets (~1-2
+/// min of media) it gives up and lets everything through — a target
+/// that simply isn't reachable must not mean silence forever.
+pub struct LandingFilter {
+    target: f64,
+    dropped: u32,
+}
+
+impl LandingFilter {
+    pub const WINDOW_S: f64 = 10.0;
+    const MAX_DROPPED: u32 = 3000;
+
+    pub fn new(target: f64) -> Self {
+        LandingFilter { target, dropped: 0 }
+    }
+
+    /// `true` = drop the packet. `pts` in seconds on the same scale as
+    /// `target`; `None` (no PTS) passes. Returns `Done` once the
+    /// filter can be removed.
+    pub fn check(&mut self, pts: Option<f64>, is_key: bool, need_key: bool) -> LandingVerdict {
+        let Some(p) = pts else {
+            return LandingVerdict::Pass;
+        };
+        let inside = (p - self.target).abs() <= Self::WINDOW_S;
+        // Nothing dropped yet = libav's own landing (already on a
+        // keyframe): accept it as is.
+        if inside && (is_key || !need_key || self.dropped == 0) {
+            return LandingVerdict::Done;
+        }
+        self.dropped += 1;
+        if self.dropped > Self::MAX_DROPPED {
+            return LandingVerdict::Done;
+        }
+        LandingVerdict::Drop
+    }
+
+    pub fn dropped(&self) -> u32 {
+        self.dropped
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum LandingVerdict {
+    /// Keep the packet; the filter is still active.
+    Pass,
+    /// Drop the packet.
+    Drop,
+    /// Keep the packet and remove the filter.
+    Done,
+}
+
+/// libav interrupt callback bound to a Rust closure, for the lifetime
+/// of the guard (declare it AFTER the `Input` so it drops first).
+///
+/// Why: at the live edge `av_read_frame` blocks until the next
+/// fragment shows up — up to a whole fragment (2 s on Twitch). The
+/// decode threads only look at their seek channel between packets,
+/// so a seek issued meanwhile waited that long; with audio the video
+/// then sat in the post-seek hold (up to its 1.5 s valve) on top of
+/// it: "← takes 2-3 s to load". The callback reports "abort" while a
+/// seek is pending: the blocked read returns AVERROR_EXIT at once,
+/// the thread's `Some(Err(_)) => continue` takes it back to the seek
+/// handling, and the seek itself resets the demuxer state (an
+/// aborted fragment download doesn't matter: it's discarded anyway).
+pub struct InterruptGuard {
+    ctx: *mut ff::AVFormatContext,
+    // Thin pointer for the C opaque: Box<Box<dyn Fn>>.
+    _f: Box<Box<dyn Fn() -> bool>>,
+}
+
+unsafe extern "C" fn interrupt_trampoline(opaque: *mut std::ffi::c_void) -> std::ffi::c_int {
+    // SAFETY: `opaque` is the Box<dyn Fn> owned by the live guard.
+    let f = unsafe { &*(opaque as *const Box<dyn Fn() -> bool>) };
+    std::ffi::c_int::from(f())
+}
+
+impl InterruptGuard {
+    pub fn install(
+        ictx: &mut ffmpeg::format::context::Input,
+        f: impl Fn() -> bool + 'static,
+    ) -> Self {
+        let f: Box<Box<dyn Fn() -> bool>> = Box::new(Box::new(f));
+        let ctx = unsafe { ictx.as_mut_ptr() };
+        // SAFETY: the demuxer reads the callback through a pointer to
+        // this field (hls keeps `&s->interrupt_callback`), so setting
+        // it after open applies to every later read/reload/fragment.
+        unsafe {
+            (*ctx).interrupt_callback = ff::AVIOInterruptCB {
+                callback: Some(interrupt_trampoline),
+                opaque: &*f as *const Box<dyn Fn() -> bool> as *mut std::ffi::c_void,
+            };
+        }
+        Self { ctx, _f: f }
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        // SAFETY: the Input outlives the guard (declared before it).
+        unsafe {
+            (*self.ctx).interrupt_callback =
+                ff::AVIOInterruptCB { callback: None, opaque: std::ptr::null_mut() };
+        }
+    }
+}
+
+/// Is this an hls demuxer context on a LIVE playlist (no duration)?
+pub fn is_live_hls(ictx: &ffmpeg::format::context::Input) -> bool {
+    ictx.duration() <= 0 && ictx.format().name().contains("hls")
+}
+
 /// Extra hls demuxer options for `source::open()` (on top of the
 /// generic network ones). Only applied to URLs `is_hls_url` accepts.
-pub fn open_opts(opts: &mut ffmpeg::Dictionary) {
+pub fn open_opts(opts: &mut ffmpeg::Dictionary, local_dvr: bool) {
     // Live: start 3 fragments before the live edge (the de-facto
     // standard: headroom to download without running dry). Ignored
-    // for VODs.
-    opts.set("live_start_index", "-3");
+    // for VODs. The local DVR playlist (hlsdvr) already begins where
+    // playback should start → its first fragment (index 0).
+    opts.set("live_start_index", if local_dvr { "0" } else { "-3" });
     // Reuse the HTTP connection between fragments (keep-alive):
     // without it every fragment pays a TCP+TLS handshake — very
     // noticeable on live streams with 2 s fragments.
@@ -119,6 +283,17 @@ pub fn pick_variant(media: &Path) -> Option<PathBuf> {
     let variants = parse_master(&text);
     let best = select_variant(&variants)?;
     let abs = join_url(&url, &best.uri);
+    // Every video variant, best first: the live DVR can switch between
+    // them on the fly (hlsdvr::switch_variant).
+    let mut list: Vec<&Variant> = variants.iter().filter(|v| v.height.is_some()).collect();
+    list.sort_by_key(|v| std::cmp::Reverse((v.height.unwrap_or(0), v.bandwidth)));
+    *VARIANTS.lock().unwrap() = list
+        .iter()
+        .map(|v| VariantInfo {
+            label: format!("{}p", v.height.unwrap_or(0)),
+            url: join_url(&url, &v.uri),
+        })
+        .collect();
     let label = match (best.width, best.height) {
         (Some(w), Some(h)) => format!("{w}x{h}"),
         _ => format!("{} kbps", best.bandwidth / 1000),
@@ -128,6 +303,21 @@ pub fn pick_variant(media: &Path) -> Option<PathBuf> {
 }
 
 // -------------------------------------------------------- master m3u8 --
+
+/// A video variant of the master playlist the stream was picked from.
+#[derive(Clone, Debug)]
+pub struct VariantInfo {
+    pub label: String,
+    pub url: String,
+}
+
+static VARIANTS: std::sync::Mutex<Vec<VariantInfo>> = std::sync::Mutex::new(Vec::new());
+
+/// The master playlist's video variants, best first (empty when the
+/// input wasn't a master playlist).
+pub fn variants() -> Vec<VariantInfo> {
+    VARIANTS.lock().unwrap().clone()
+}
 
 /// One variant from the master playlist (#EXT-X-STREAM-INF + URI).
 #[derive(Debug, PartialEq)]
@@ -201,7 +391,7 @@ pub(crate) fn attr_value<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
 /// decode cost for tiny cells), ties broken by bitrate. When none
 /// declares a resolution, take the highest bitrate. Audio-only
 /// variants are skipped when there are alternatives with video.
-fn select_variant<'a>(vs: &'a [Variant]) -> Option<&'a Variant> {
+fn select_variant(vs: &[Variant]) -> Option<&Variant> {
     let with_video: Vec<&Variant> = vs.iter().filter(|v| v.height.is_some()).collect();
     if with_video.is_empty() {
         return vs.iter().max_by_key(|v| v.bandwidth);
@@ -258,6 +448,28 @@ pub(crate) fn http_get(url: &str, max: usize) -> Result<String> {
 /// Binary variant of http_get: .ts/.m4s segments are raw bytes
 /// (from_utf8_lossy would corrupt them). Used by the DVR proxy.
 pub(crate) fn http_get_bytes(url: &str, max: usize) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    http_stream(url, max, |chunk| {
+        data.extend_from_slice(chunk);
+        true
+    })?;
+    Ok(data)
+}
+
+/// GET `url` and hand the body to `on_chunk` AS IT ARRIVES (up to
+/// `max` bytes; `on_chunk` returns false to stop early). Returns the
+/// byte count. Needed for Twitch's #EXT-X-TWITCH-PREFETCH fragments:
+/// the CDN answers while the fragment is still being encoded and
+/// trickles it out in real time (~2 s for a 2 s fragment), so waiting
+/// for the whole body throws away that much latency.
+// bindgen types FFmpeg's #define flags as i32 or u32 depending on the
+// FFmpeg/bindgen version and platform: the cast is needed elsewhere.
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn http_stream(
+    url: &str,
+    max: usize,
+    mut on_chunk: impl FnMut(&[u8]) -> bool,
+) -> Result<usize> {
     // Idempotent; needed if it hasn't run yet (network/winsock init).
     let _ = ffmpeg::init();
     let curl = CString::new(url).map_err(|_| anyhow!("URL contains NUL"))?;
@@ -278,23 +490,26 @@ pub(crate) fn http_get_bytes(url: &str, max: usize) -> Result<Vec<u8>> {
         if ret < 0 || ctx.is_null() {
             bail!("avio_open2: error {ret}");
         }
-        let mut data = Vec::new();
-        let mut chunk = [0u8; 8192];
+        let mut total = 0usize;
+        let mut chunk = [0u8; 16384];
         loop {
-            // `as *mut _`: avio_read's buffer is unsigned char* — let
-            // the compiler type the pointer (ARM portability, same
-            // lesson as av_err_str in hwdec.rs).
-            let n = ff::avio_read(ctx, chunk.as_mut_ptr() as *mut _, chunk.len() as i32);
+            // avio_read_partial: return whatever is buffered instead of
+            // blocking until the 16 KB are full — a trickling prefetch
+            // fragment reaches the demuxer packet by packet. `as *mut
+            // _`: the buffer is unsigned char* — let the compiler type
+            // the pointer (ARM portability, same lesson as av_err_str
+            // in hwdec.rs).
+            let n = ff::avio_read_partial(ctx, chunk.as_mut_ptr() as *mut _, chunk.len() as i32);
             if n <= 0 {
                 break;
             }
-            data.extend_from_slice(&chunk[..n as usize]);
-            if data.len() >= max {
+            total += n as usize;
+            if !on_chunk(&chunk[..n as usize]) || total >= max {
                 break;
             }
         }
         ff::avio_closep(&mut ctx);
-        Ok(data)
+        Ok(total)
     }
 }
 
@@ -303,6 +518,25 @@ pub(crate) fn http_get_bytes(url: &str, max: usize) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_filter_skips_other_timelines() {
+        // Seek to 30 s landed inside an ad (PTS 5003): drop the ad,
+        // then wait for a KEYFRAME back on the content timeline.
+        let mut f = LandingFilter::new(30.0);
+        assert_eq!(f.check(Some(5003.3), true, true), LandingVerdict::Drop);
+        assert_eq!(f.check(None, false, true), LandingVerdict::Pass);
+        assert_eq!(f.check(Some(23.5), false, true), LandingVerdict::Drop);
+        assert_eq!(f.check(Some(23.6), true, true), LandingVerdict::Done);
+        // Audio (any packet is a valid restart point).
+        let mut f = LandingFilter::new(30.0);
+        assert_eq!(f.check(Some(5003.3), false, false), LandingVerdict::Drop);
+        assert_eq!(f.check(Some(27.0), false, false), LandingVerdict::Done);
+        // Normal landing: the first packet is already fine.
+        let mut f = LandingFilter::new(30.0);
+        assert_eq!(f.check(Some(27.5), false, true), LandingVerdict::Done);
+        assert_eq!(f.dropped(), 0);
+    }
 
     #[test]
     fn detects_hls_urls() {

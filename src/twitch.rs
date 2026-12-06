@@ -210,6 +210,9 @@ fn json_str_field(json: &str, name: &str) -> Option<String> {
 /// `post_data` forces the POST method and sends the body during the
 /// handshake; the response reads like any other avio stream. The body
 /// travels as a BINARY option → hex string (av_opt_set convention).
+// bindgen types FFmpeg's #define flags as i32 or u32 depending on the
+// FFmpeg/bindgen version and platform: the cast is needed elsewhere.
+#[allow(clippy::unnecessary_cast)]
 fn http_post(url: &str, headers: &str, body: &[u8]) -> Result<String> {
     let _ = ffmpeg::init();
     let curl = CString::new(url).map_err(|_| anyhow!("URL contains NUL"))?;

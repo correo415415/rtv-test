@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Benchmark of rtv's 6 backends: bytes emitted per frame and CPU.
+"""Benchmark of rtv's backends: bytes emitted per frame and CPU.
 
 Plays a synthetic video (testsrc2 720p 30fps) in a 100x30 pty with
 each backend for N seconds, measuring:
@@ -16,9 +16,9 @@ import subprocess
 import sys
 import time
 
-BACKENDS = ["kitty", "iterm2", "sixel", "blocks", "ascii"]
+BACKENDS = ["kitty", "iterm2", "sixel", "blocks", "braille", "ascii"]
 COLS, ROWS = 100, 30
-FPS = 30  # fps del fixture
+FPS = 30  # fixture fps
 
 
 def make_fixture(path):
@@ -123,8 +123,8 @@ def main():
     make_fixture(video)
 
     frames = seconds * FPS
-    print(f"fixture: testsrc2 1280x720@{FPS} h264 | pty {COLS}x{ROWS} | {seconds:.0f}s por backend\n")
-    print(f"{'backend':<9} {'MB emitidos':>12} {'KB/frame':>10} {'CPU s':>7} {'CPU %':>6}")
+    print(f"fixture: testsrc2 1280x720@{FPS} h264 | pty {COLS}x{ROWS} | {seconds:.0f}s per backend\n")
+    print(f"{'backend':<9} {'MB emitted':>12} {'KB/frame':>10} {'CPU s':>7} {'CPU %':>6}")
     for backend in BACKENDS:
         total, cpu = bench(rtv, video, backend, seconds)
         mb = total / (1024 * 1024)

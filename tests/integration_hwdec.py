@@ -31,7 +31,7 @@ BIN = os.environ.get("RTV_BIN") or os.path.join(
 
 PLAY_SECS = 6.0
 MIN_FRAMES = 40          # ~6 s a 25 fps con margen amplio de warmup
-AVDIFF_MEDIAN_MS = 120.0 # mismo umbral que integration_sync.py
+AVDIFF_MEDIAN_MS = 120.0 # same threshold as integration_sync.py
 
 fails = []
 

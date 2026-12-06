@@ -26,7 +26,7 @@ use crossterm::{
 };
 use std::io::{stdout, Stdout, Write};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::audio;
@@ -74,6 +74,8 @@ pub struct Config {
     /// Initial embedded subtitle track (--sid / --slang).
     pub sid: Option<usize>,
     pub slang: Option<String>,
+    /// Twitch channel whose chat goes in a side panel (--chat).
+    pub chat: Option<String>,
 }
 
 /// One option in the subtitle cycle (`j`/`J` key):
@@ -178,8 +180,8 @@ fn hud_bar_w(cols: u16) -> usize {
 /// in 1-based coordinates, or None if the current HUD draws no bar
 /// (hidden HUD, or the short <60-col line that omits it).
 ///
-/// The HUD line with a bar always starts " ▶ [" / " ⏸ [": space (1)
-/// + flag (1) + space (1) + '[' (1) → the bar spans columns
+/// The HUD line with a bar always starts " ▶ [" / " ⏸ [": space,
+/// flag, space and '[' (1 column each) → the bar spans columns
 /// 5..5+bar_w-1. With a 2-line HUD the bar sits on the SECOND-TO-LAST
 /// row; with 1 line, on the last.
 fn bar_hitbox(cols: u16, rows: u16, hud_lines: u16) -> Option<(u16, u16, u16)> {
@@ -206,7 +208,18 @@ fn hud_rows_for(cols: u16, rows: u16) -> u16 {
 
 pub fn run(cfg: Config) -> Result<()> {
     let backend = renderer::detect_backend(cfg.forced_backend.as_deref());
-    let (mut cols, mut rows) = terminal::size().unwrap_or((80, 24));
+    let (mut term_cols, mut rows) = terminal::size().unwrap_or((80, 24));
+    // Twitch chat side panel (--chat): `cols` is the width left for
+    // video + HUD + subs; the panel takes the columns to its right.
+    let chat = cfg.chat.as_deref().map(crate::chat::Chat::start);
+    let mut chat_visible = chat.is_some();
+    // (generation, term cols, rows) of the last panel paint.
+    let mut chat_drawn: Option<(u64, u16, u16)> = None;
+    let mut chat_last_paint = Instant::now();
+    let mut cols = video_cols(term_cols, chat_visible);
+    // Key help page (`?`): owns the video area while shown.
+    let mut help_visible = false;
+    let mut help_dirty = false;
 
     let mut so = stdout();
     let _guard = TerminalGuard::enter(&mut so)?;
@@ -228,7 +241,28 @@ pub fn run(cfg: Config) -> Result<()> {
         let _ = so.flush();
     }
 
-    let cell_px = terminfo::probe_cell_px(cols, rows);
+    // Terminals the environment didn't identify: ask them (raw mode is
+    // on now). Only upgrades from the half-blocks fallback; an explicit
+    // --backend is never second-guessed.
+    let forced_valid = cfg
+        .forced_backend
+        .as_deref()
+        .and_then(renderer::Backend::from_str)
+        .is_some();
+    let backend = if backend == renderer::Backend::HalfBlocks && !forced_valid {
+        let caps = terminfo::query_graphics();
+        if caps.kitty {
+            renderer::Backend::Kitty
+        } else if caps.sixel {
+            renderer::Backend::Sixel
+        } else {
+            backend
+        }
+    } else {
+        backend
+    };
+
+    let cell_px = terminfo::probe_cell_px(term_cols, rows);
 
     // --- Container track inventory (audio + text subs) ---
     // With dual input (--audio) the AUDIO tracks live in the audio
@@ -470,6 +504,8 @@ pub fn run(cfg: Config) -> Result<()> {
     // that arrives on time (catch-up complete).
     let mut refine_catchup: Option<i32> = None;
 
+    // PTS of the last "# LAT" sync-log line (live streams).
+    let mut last_lat_log_pts = f64::NEG_INFINITY;
     // Optional sync log (for integration tests):
     // RTV_SYNC_LOG=/path/file → one line per shown frame:
     //   wall_s master_s video_pts_s avdiff_ms dropped_win dec_w dec_h
@@ -488,6 +524,9 @@ pub fn run(cfg: Config) -> Result<()> {
     // time. Calling set(0.0) would bump the serials to 1, leaving the
     // producers (serial 0) invalidated forever.
 
+    // Live: jump back toward the edge when latency piles up.
+    let mut catchup = playback::LiveCatchup::new(is_live);
+
     'main: loop {
         // 0) Audio gate valve: if no video frame has been shown
         //    within 10 s (broken video stream, decoder stuck on
@@ -496,10 +535,73 @@ pub fn run(cfg: Config) -> Result<()> {
         gate.tick(&audio_handle);
 
         // 1) Input.
-        let cmds = input::poll_command().unwrap_or_default();
+        let mut cmds = input::poll_command().unwrap_or_default();
+        // Live catch-up: injected as a regular seek (same atomic order
+        // and audio landing as a keypress).
+        let ready = !master.is_paused() && !pending_video_landing && !pending_audio_landing
+            && (!using_audio || master.master_anchored());
+        if let Some(t) = catchup.poll(master.now(), ready) {
+            cmds.push(Cmd::SeekRel(t - master.now()));
+        }
+        // Chat panel: repaint when there are new messages (≤ 10/s) or
+        // after anything wiped it (2J, resize).
+        if let (Some(ch), true) = (chat.as_ref(), chat_visible && cols < term_cols) {
+            let key = (ch.generation(), term_cols, rows);
+            if chat_drawn.map(|k| (k.1, k.2)) != Some((key.1, key.2))
+                || (chat_drawn != Some(key) && chat_last_paint.elapsed() >= Duration::from_millis(100))
+            {
+                let mut sol = so.lock();
+                draw_chat_panel(&mut sol, ch, cols, term_cols, rows);
+                let _ = sol.flush();
+                chat_drawn = Some(key);
+                chat_last_paint = Instant::now();
+            }
+        }
+        if cmds.iter().any(|c| matches!(c, Cmd::ToggleHelp)) {
+            help_visible = !help_visible;
+            renderer_.suppressed = help_visible;
+            HELP_VISIBLE.store(help_visible, Ordering::Relaxed);
+            if help_visible {
+                help_dirty = true;
+            } else {
+                let mut sol = so.lock();
+                let _ = renderer_.clear_screen(&mut sol);
+                drop(sol);
+                hud_cache = None;
+                sub_cache = None;
+                chat_drawn = None;
+                // Same path as a resize: re-layout + repaint of the
+                // cached frame right away (also when paused).
+                cmds.push(Cmd::Resize(term_cols, rows));
+            }
+        }
+        if help_visible && help_dirty {
+            let mut sol = so.lock();
+            let _ = renderer_.clear_screen(&mut sol);
+            draw_help(&mut sol, cols, rows, is_live, chat.is_some());
+            let _ = sol.flush();
+            drop(sol);
+            help_dirty = false;
+            chat_drawn = None;
+        }
+        if chat.is_some() && cmds.iter().any(|c| matches!(c, Cmd::ToggleChat)) {
+            chat_visible = !chat_visible;
+            chat_drawn = None;
+            // Same path as a terminal resize: new layout, decoder
+            // dims, immediate repaint of the cached frame.
+            cmds.push(Cmd::Resize(term_cols, rows));
+        }
         for cmd in cmds {
+            // "Go live" = a seek clamped to the window's upper bound,
+            // which on live is the live edge minus the cushion.
+            let cmd = match cmd {
+                Cmd::GoLive if is_live => Cmd::SeekRel(f64::INFINITY),
+                Cmd::GoLive => continue,
+                c => c,
+            };
             match cmd {
                 Cmd::Quit => break 'main,
+                Cmd::ToggleChat | Cmd::ToggleHelp => {}
                 Cmd::TogglePause => {
                     if master.is_paused() {
                         master.resume();
@@ -512,6 +614,7 @@ pub fn run(cfg: Config) -> Result<()> {
                         if let Some(a) = audio_handle.as_ref() {
                             a.pause_stream();
                         }
+                        catchup.on_pause();
                     }
                 }
                 Cmd::SeekRel(..) | Cmd::MouseClick(..) => {
@@ -563,6 +666,10 @@ pub fn run(cfg: Config) -> Result<()> {
                         }
                         _ => unreachable!(),
                     };
+                    if playback::live_seek_is_noop(is_live, now, target) {
+                        continue;
+                    }
+                    catchup.on_seek(now, target, max_t);
                     if let Some(log) = sync_log.as_mut() {
                         let _ = writeln!(
                             log,
@@ -717,6 +824,7 @@ pub fn run(cfg: Config) -> Result<()> {
                             dst_h = nh;
                             dec.resize(dst_w, dst_h);
                             hud_cache = None;
+                            chat_drawn = None;
                             renderer_.reset_layout_cache();
                             force_full_redraw = true;
                             if let Some(f) = last_frame.as_mut() {
@@ -727,11 +835,12 @@ pub fn run(cfg: Config) -> Result<()> {
                                     backend, cell_px, f.width, f.height, cols, vid_rows,
                                 );
                                 let mut sol = so.lock();
-                                // Sin 2J manual: reset_layout_cache ya
-                                // fuerza el clear DENTRO del batch
-                                // sincronizado (?2026) del renderer;
-                                // el clear manual fuera del batch era
-                                // el parpadeo visible al pulsar `j`.
+                                // No manual 2J: reset_layout_cache
+                                // already forces the clear INSIDE the
+                                // renderer's synchronized batch
+                                // (?2026); the manual clear outside
+                                // the batch was the visible flicker
+                                // when pressing `j`.
                                 let _ = renderer_.draw(&mut sol, f, cols, vid_rows, ox, oy);
                                 let _ = sol.flush();
                                 force_full_redraw = false;
@@ -749,7 +858,9 @@ pub fn run(cfg: Config) -> Result<()> {
                     // only shrinking was handled; on growth the picture
                     // stayed small until the decoder caught up with the
                     // new dims, up to ~2.5 s with a full queue).
-                    cols = c.max(4);
+                    term_cols = c.max(4);
+                    help_dirty = help_visible;
+                    cols = video_cols(term_cols, chat_visible);
                     rows = r.max(3);
                     hud_lines = hud_rows_for(cols, rows);
                     sub_rows = sub_rows_for(rows, sub_track.is_some());
@@ -776,7 +887,7 @@ pub fn run(cfg: Config) -> Result<()> {
                     dst_w = nw;
                     dst_h = nh;
                     dec.resize(dst_w, dst_h);
-                    hud_cache = None; sub_cache = None;
+                    hud_cache = None; sub_cache = None; chat_drawn = None;
                     renderer_.reset_layout_cache();
                     force_full_redraw = true;
                     if let Some(f) = last_frame.as_mut() {
@@ -793,8 +904,18 @@ pub fn run(cfg: Config) -> Result<()> {
                         force_full_redraw = false;
                     }
                 }
-                Cmd::None => {}
+                Cmd::CycleQuality(d) => {
+                    if let Some(label) = crate::hlsdvr::switch_variant(d) {
+                        osd = Some((format!("Quality: {label}"), Instant::now()));
+                    }
+                }
+                Cmd::None | Cmd::GoLive => {}
             }
+        }
+
+        // 1.1) Live auto-downgrade (network slower than real time).
+        if let Some(label) = crate::hlsdvr::take_auto_downgrade() {
+            osd = Some((format!("Quality: {label} (slow network)"), Instant::now()));
         }
 
         // 1.2) Track-switch OSD expiry (~2.5 s): once osd goes back
@@ -817,9 +938,18 @@ pub fn run(cfg: Config) -> Result<()> {
         //      false, so the landing doesn't re-point anything).
         if refine_deadline.map(|t| Instant::now() >= t).unwrap_or(false) {
             refine_deadline = None;
-            let max_t = (dec.duration - 0.5).max(0.0);
+            // Same bounds as a user seek. On LIVE streams `duration`
+            // is AV_NOPTS_VALUE/1e6 (hugely negative but finite), so
+            // the VOD formula `(duration - 0.5).max(0.0)` gave 0 and
+            // every grow re-decoded from t=0: the hls demuxer refused
+            // the seek and the decoder froze ~1.6 s while it recovered.
+            let (min_t, max_t) =
+                playback::seek_window(is_live, live_start_pts, max_live_pts, dec.duration);
+            // Live edge not known yet (window still empty): don't clamp
+            // the upper bound down to the start.
+            let max_t = if is_live { max_t.max(last_shown_pts) } else { max_t };
             if master.is_paused() {
-                dec.refine_at(last_shown_pts.min(max_t));
+                dec.refine_at(last_shown_pts.max(min_t).min(max_t));
                 show_one_frame_paused = true;
                 refine_catchup = None;
             } else if using_audio && !master.master_anchored() {
@@ -835,7 +965,10 @@ pub fn run(cfg: Config) -> Result<()> {
                 // the slow case (late frames get dropped either way
                 // and the re-sync point is the same: when decode
                 // catches up to the master clock).
-                let target = (master.now() + 0.05).max(0.0).min(max_t);
+                // Live: the master runs slightly ahead of the last
+                // decoded PTS, so allow the 50 ms lead past max_t.
+                let hi = if is_live { max_t + 0.05 } else { max_t };
+                let target = (master.now() + 0.05).max(min_t).min(hi);
                 refine_catchup = Some(dec.refine_at(target));
                 pending = None; // stale serial
             }
@@ -874,11 +1007,11 @@ pub fn run(cfg: Config) -> Result<()> {
                             // Clear inside the renderer's ?2026 batch
                             // (via reset_layout_cache) — no flash.
                             force_full_redraw = false;
-                            hud_cache = None; sub_cache = None;
+                            hud_cache = None; sub_cache = None; chat_drawn = None;
                             renderer_.reset_layout_cache();
                         }
                         if matches!(renderer_.draw(&mut sol, &frame, cols, vid_rows, ox, oy), Ok(true)) {
-                            hud_cache = None; sub_cache = None;
+                            hud_cache = None; sub_cache = None; chat_drawn = None;
                         }
                         drop(sol);
                         last_shown_pts = frame.pts;
@@ -1054,11 +1187,11 @@ pub fn run(cfg: Config) -> Result<()> {
                     // makes the renderer emit the clear INSIDE the
                     // synchronized batch (?2026) → no black flash.
                     force_full_redraw = false;
-                    hud_cache = None; sub_cache = None;
+                    hud_cache = None; sub_cache = None; chat_drawn = None;
                     renderer_.reset_layout_cache();
                 }
                 if matches!(renderer_.draw(&mut sol, &frame, cols, vid_rows, ox, oy), Ok(true)) {
-                    hud_cache = None; sub_cache = None;
+                    hud_cache = None; sub_cache = None; chat_drawn = None;
                 }
             }
             vidclk.set_pts(frame.pts, vidclk.current_serial());
@@ -1165,6 +1298,9 @@ pub fn run(cfg: Config) -> Result<()> {
             if live_start_pts.is_none() {
                 live_start_pts = Some(frame.pts);
             }
+            // Edge BEFORE this frame: the discontinuity shift below
+            // must not count the jumped frame twice.
+            let prev_max_live = max_live_pts;
             if frame.pts > max_live_pts {
                 max_live_pts = frame.pts;
             }
@@ -1179,15 +1315,35 @@ pub fn run(cfg: Config) -> Result<()> {
                 // the displayed clock stays continuous across the jump.
                 let elapsed =
                     (last_shown_pts - live_start_pts.unwrap_or(frame.pts)).max(0.0);
-                master.retarget(frame.pts);
-                if let Some(a) = audio_handle.as_ref() {
-                    a.seek(frame.pts);
+                // WITH AUDIO the audio needs NO seek: it crosses the
+                // same discontinuity in its own stream, at the same
+                // playback instant (both were in sync before it). The
+                // sink restarts its ×1.02 limiter when a chunk jumps
+                // away from the expected PTS (`expected_next_pts`),
+                // so the audio clock follows the new timeline by
+                // itself; until it does, |diff| > AV_NOSYNC_THRESHOLD
+                // and the video runs at its natural rate (ffplay).
+                // Seeking the audio to `frame.pts` was WRONG: libav's
+                // hls demuxer maps a seek to a fragment by cumulative
+                // EXTINF durations from the first PTS, which across a
+                // discontinuity points somewhere else entirely — the
+                // audio landed seconds away (measured with
+                // tests/integration_live_hls.py: video on the ad, audio
+                // already on the content, then a 7.5 s freeze).
+                // Without audio the master IS the video clock: `set`
+                // (serial bump) re-anchors it on the new timeline.
+                if !using_audio {
+                    master.set(frame.pts);
                 }
                 vidclk.set_pts(frame.pts, vidclk.current_serial());
                 last_shown_pts = frame.pts;
                 frame_timer = wall_now_f64();
                 live_start_pts = Some(frame.pts - elapsed);
-                max_live_pts = max_live_pts.max(frame.pts);
+                // Shift the live edge by the same jump so the DVR
+                // window keeps its length in the new timeline (with a
+                // BACKWARD jump the old max stayed above every new PTS
+                // and → seeks targeted times that no longer exist).
+                max_live_pts = (prev_max_live + jump).max(frame.pts);
             }
         }
 
@@ -1280,11 +1436,11 @@ pub fn run(cfg: Config) -> Result<()> {
                 // Clear inside the renderer's ?2026 batch
                 // (via reset_layout_cache) — no flash.
                 force_full_redraw = false;
-                hud_cache = None; sub_cache = None;
+                hud_cache = None; sub_cache = None; chat_drawn = None;
                 renderer_.reset_layout_cache();
             }
             if matches!(renderer_.draw(&mut sol, &frame, cols, vid_rows, ox, oy), Ok(true)) {
-                hud_cache = None; sub_cache = None;
+                hud_cache = None; sub_cache = None; chat_drawn = None;
             }
         }
 
@@ -1314,6 +1470,22 @@ pub fn run(cfg: Config) -> Result<()> {
                 dec_w,
                 dec_h,
             );
+            // Live: real latency (PROGRAM-DATE-TIME based) about once
+            // per second, as a comment line the per-frame parsers skip.
+            if is_live && (frame.pts - last_lat_log_pts).abs() >= 1.0 {
+                if let Some(lat) = crate::hlsdvr::latency_at(frame.pts) {
+                    let ahead = crate::hlsdvr::edge_ahead_of(frame.pts).unwrap_or(f64::NAN);
+                    let _ = writeln!(
+                        log,
+                        "# LAT wall={:.4} pts={:.3} lat={:.3} ahead={:.3}",
+                        wall_now_f64(),
+                        frame.pts,
+                        lat,
+                        ahead
+                    );
+                    last_lat_log_pts = frame.pts;
+                }
+            }
             let _ = log.flush();
         }
 
@@ -1402,6 +1574,80 @@ pub fn run(cfg: Config) -> Result<()> {
 
 // -------------------- layout / HUD helpers --------------------
 
+/// The help page is up: subtitle and HUD painters stay quiet.
+static HELP_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Key help page, centered in the `cols`×`rows` area (the chat panel,
+/// if any, stays visible to the right).
+fn draw_help(out: &mut impl Write, cols: u16, rows: u16, is_live: bool, has_chat: bool) {
+    let mut lines: Vec<(&str, &str)> = vec![
+        ("Space", "pause / resume"),
+        ("← / →", "seek -5 / +5 s"),
+        ("click / drag bar", "jump / scrub"),
+        ("↑ / ↓", "volume ±5"),
+        ("a / A", "next / previous audio track"),
+        ("j / J", "next / previous subtitles"),
+    ];
+    if is_live {
+        lines.push(("l / End", "back to the live edge"));
+        lines.push(("v / V", "lower / raise quality"));
+    }
+    if has_chat {
+        lines.push(("c", "show / hide chat"));
+    }
+    lines.push(("? / F1", "close this help"));
+    lines.push(("q / Esc", "quit"));
+    let key_w = lines.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0);
+    let body: Vec<String> = lines
+        .iter()
+        .map(|(k, d)| format!("  \x1b[1m{k:>key_w$}\x1b[0m   {d}"))
+        .collect();
+    let width = key_w + 3 + lines.iter().map(|(_, d)| d.chars().count()).max().unwrap_or(0) + 2;
+    let height = body.len() + 2;
+    let x0 = (cols as usize).saturating_sub(width) / 2 + 1;
+    let y0 = (rows as usize).saturating_sub(height) / 2 + 1;
+    let mut s = String::from("\x1b[?2026h\x1b[0m");
+    s.push_str(&format!("\x1b[{y0};{x0}H\x1b[1mrtv — keys\x1b[0m"));
+    for (i, l) in body.iter().enumerate() {
+        s.push_str(&format!("\x1b[{};{x0}H{l}", y0 + 2 + i));
+    }
+    s.push_str("\x1b[?2026l");
+    let _ = out.write_all(s.as_bytes());
+}
+
+/// Columns left for the video when the chat panel is shown: the panel
+/// takes a quarter of the terminal (24..=42 cols) plus a separator,
+/// and only when there's room for both (≥ 60 cols).
+fn video_cols(term_cols: u16, chat_visible: bool) -> u16 {
+    if chat_visible && term_cols >= 60 {
+        term_cols - (term_cols / 4).clamp(24, 42) - 1
+    } else {
+        term_cols
+    }
+}
+
+/// Paints the chat panel to the right of column `cols` (separator at
+/// `cols + 1`, text from `cols + 2` to the right edge), full height,
+/// inside one synchronized batch. The panel is the rightmost region,
+/// so `EL` (erase to end of line) clears exactly its leftovers.
+fn draw_chat_panel(out: &mut impl Write, chat: &crate::chat::Chat, cols: u16, term_cols: u16, rows: u16) {
+    let width = term_cols.saturating_sub(cols + 1) as usize;
+    if width < 4 || rows == 0 {
+        return;
+    }
+    let lines = crate::chat::panel_lines(chat, width, rows as usize);
+    let mut s = String::from("\x1b[?2026h");
+    for (i, l) in lines.iter().enumerate() {
+        let row = i + 1;
+        s.push_str(&format!(
+            "\x1b[{row};{}H\x1b[0;2m│\x1b[0m{l}\x1b[0m\x1b[K",
+            cols + 1
+        ));
+    }
+    s.push_str("\x1b[0m\x1b[?2026l");
+    let _ = out.write_all(s.as_bytes());
+}
+
 fn compute_layout(
     backend: renderer::Backend,
     source_size: (u32, u32),
@@ -1443,6 +1689,7 @@ fn offsets_for_frame(
 fn px_per_cell(backend: renderer::Backend, cell: CellPx) -> (u32, u32) {
     match backend {
         renderer::Backend::HalfBlocks => (1, 2),
+        renderer::Backend::Braille => (2, 4),
         renderer::Backend::Ascii => (1, 1),
         _ => (cell.w.max(1), cell.h.max(1)),
     }
@@ -1499,7 +1746,7 @@ fn draw_subs_dispatch(
     t: f64,
     cache: &mut Option<(u16, u16, u16, String)>,
 ) {
-    if sub_rows == 0 {
+    if sub_rows == 0 || HELP_VISIBLE.load(Ordering::Relaxed) {
         return;
     }
     let Some(track) = track else { return };
@@ -1577,7 +1824,7 @@ fn draw_hud_dispatch(
     // Tiny terminal: HUD hidden — there's nothing legible to paint
     // and rewriting it truncated every frame is the main source of
     // flicker with small windows.
-    if hud_lines == 0 {
+    if hud_lines == 0 || HELP_VISIBLE.load(Ordering::Relaxed) {
         // Pending flush for the just-drawn frame (this same dispatch
         // used to do it when writing the HUD).
         let mut sol = so.lock();
@@ -1749,7 +1996,17 @@ fn format_hud_lines(
         // received vs served to the demuxer) and how much DVR has
         // accumulated.
         if let Some((behind, total)) = crate::hlsdvr::stats() {
-            b.push_str(&format!(" · lat {behind:.1}s (dvr {})", fmt_time(total)));
+            // `lat` = real latency against the origin's wall clock
+            // (#EXT-X-PROGRAM-DATE-TIME), comparable with the Twitch
+            // web player's "latency to broadcaster"; `buf` = seconds
+            // downloaded ahead of what's being played.
+            if let Some(lat) = crate::hlsdvr::latency_at(clock.now()) {
+                b.push_str(&format!(" · lat {lat:.1}s"));
+            }
+            b.push_str(&format!(" · buf {behind:.1}s (dvr {})", fmt_time(total)));
+            if let Some(q) = crate::hlsdvr::variant_label() {
+                b.push_str(&format!(" · {q}"));
+            }
             // Accumulated advertising (if any): total ad seconds the
             // DVR has received since startup.
             let ad_s = crate::hlsdvr::ad_total_s();
@@ -1774,7 +2031,7 @@ fn format_hud_lines(
             line1.push_str(&stats_block());
         }
         let line2 =
-            " q=quit · ␣=pause · ←/→=seek ±5s · click bar=go to · ↑/↓=vol ±5 · a=audio · j=subs"
+            " q=quit · ␣=pause · ←/→=seek ±5s · click bar=go to · ↑/↓=vol ±5 · a=audio · j=subs · ?=help"
                 .to_string();
         (line1, line2)
     } else if cols >= 60 {

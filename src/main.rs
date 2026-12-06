@@ -14,7 +14,9 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 mod audio;
 mod audio_backend;
+mod chat;
 mod clock;
+mod config;
 mod decoder;
 #[cfg(feature = "gui")]
 mod gui;
@@ -49,7 +51,7 @@ struct Cli {
     #[arg(long)]
     info: bool,
 
-    /// Force a render backend: kitty | iterm2 | sixel | blocks | ascii
+    /// Force a render backend: kitty | iterm2 | sixel | blocks | braille | ascii
     #[arg(long)]
     backend: Option<String>,
 
@@ -133,6 +135,11 @@ struct Cli {
     #[arg(long, value_name = "FILE|URL")]
     audio_file: Option<String>,
 
+    /// Show the Twitch chat of a live channel (twitch.tv/<channel>) in
+    /// a side panel (anonymous, read-only). `c` toggles it.
+    #[arg(long)]
+    chat: bool,
+
     /// Let FFmpeg and its codecs write to stderr (handy for debugging).
     #[arg(long)]
     verbose: bool,
@@ -146,7 +153,19 @@ struct Cli {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    // Defaults from the config file go BEFORE the real arguments: clap
+    // keeps the last value of an option, so the command line wins.
+    let (cfg_args, cfg_warns) = config::load();
+    for w in &cfg_warns {
+        eprintln!("{w}");
+    }
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if !cfg_args.is_empty() && !argv.is_empty() {
+        let tail = argv.split_off(1);
+        argv.extend(cfg_args.into_iter().map(Into::into));
+        argv.extend(tail);
+    }
+    let cli = Cli::parse_from(argv);
 
     // VISIBLE PANICS: the release profile uses panic=abort, and during
     // playback stderr is silenced and the terminal is in raw + alt
@@ -233,6 +252,16 @@ fn main() -> Result<()> {
     // player::run's Err was printed to a stderr already redirected to
     // /dev/null, so rtv "didn't work with some videos and didn't even
     // show an error".
+    // (Before silencing stderr, so the warning is visible.)
+    let chat_channel = if cli.chat {
+        let ch = twitch::channel_from_url(&cli.path);
+        if ch.is_none() {
+            eprintln!("rtv: --chat only works with live Twitch channels (twitch.tv/<channel>); ignoring");
+        }
+        ch
+    } else {
+        None
+    };
     let mut saved_stderr: Option<stderr_gate::Saved> = None;
     if !cli.verbose {
         ffmpeg_the_third::util::log::set_level(ffmpeg_the_third::util::log::Level::Quiet);
@@ -306,6 +335,7 @@ fn main() -> Result<()> {
         alang: cli.alang,
         sid: cli.sid,
         slang: cli.slang,
+        chat: chat_channel,
     };
 
     // --gui (the `gui` feature): an mpv-style window using the SAME

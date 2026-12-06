@@ -16,6 +16,7 @@
 //!     a software nearest blit.
 //!   * egui: immediate-mode HUD with real typography, antialiasing
 //!     and transparency — a polished look without hand-drawn glyphs.
+//!
 //!   Costs more binary size than winit+softbuffer — a deliberate
 //!   trade-off for a much better visual result.
 //!
@@ -68,6 +69,7 @@ struct PlayerCore {
     is_live: bool,
     live_start_pts: Option<f64>,
     max_live_pts: f64,
+    catchup: playback::LiveCatchup,
 
     volume: i32,
     muted: bool,
@@ -118,6 +120,7 @@ impl PlayerCore {
             is_live,
             live_start_pts: None,
             max_live_pts: f64::NEG_INFINITY,
+            catchup: playback::LiveCatchup::new(is_live),
             volume: 100,
             muted: false,
             frame_timer: wall_now_f64(),
@@ -165,6 +168,7 @@ impl PlayerCore {
             if let Some(a) = self.audio.as_ref() {
                 a.pause_stream();
             }
+            self.catchup.on_pause();
         }
     }
 
@@ -188,6 +192,10 @@ impl PlayerCore {
         }
         let now = self.master.now();
         let target = target.max(min_t).min(max_t);
+        if playback::live_seek_is_noop(self.is_live, now, target) {
+            return;
+        }
+        self.catchup.on_seek(now, target, max_t);
         self.master.set(target);
         self.dec.seek_dir(target, !now.is_finite() || target > now);
         self.pending = None;
@@ -240,6 +248,15 @@ impl PlayerCore {
     fn step(&mut self) -> StepResult {
         // Audio gate relief valve (broken video — let it play).
         self.gate.tick(&self.audio);
+
+        // Live catch-up (see playback::LiveCatchup), same as player.rs.
+        let ready = !self.master.is_paused()
+            && !self.pending_video_landing
+            && !self.pending_audio_landing
+            && (!self.using_audio || self.master.master_anchored());
+        if let Some(t) = self.catchup.poll(self.master.now(), ready) {
+            self.seek_to(t);
+        }
 
         // Paused: only pull ONE frame if a seek is pending a repaint.
         if self.master.is_paused() {
@@ -341,6 +358,7 @@ impl PlayerCore {
 
         // LIVE: PTS discontinuity (stitched ads) — re-anchor.
         if self.is_live {
+            let prev_max_live = self.max_live_pts;
             self.live_accounting(frame.pts);
             let jump = frame.pts - self.last_shown_pts;
             if jump.is_finite()
@@ -350,15 +368,16 @@ impl PlayerCore {
             {
                 let elapsed =
                     (self.last_shown_pts - self.live_start_pts.unwrap_or(frame.pts)).max(0.0);
-                self.master.retarget(frame.pts);
-                if let Some(a) = self.audio.as_ref() {
-                    a.seek(frame.pts);
+                // With audio: no seek, it crosses the discontinuity on
+                // its own — see player.rs 4.7. Video-only: re-anchor.
+                if !self.using_audio {
+                    self.master.set(frame.pts);
                 }
                 self.vidclk.set_pts(frame.pts, self.vidclk.current_serial());
                 self.last_shown_pts = frame.pts;
                 self.frame_timer = wall_now_f64();
                 self.live_start_pts = Some(frame.pts - elapsed);
-                self.max_live_pts = self.max_live_pts.max(frame.pts);
+                self.max_live_pts = (prev_max_live + jump).max(frame.pts);
             }
         }
 
@@ -476,6 +495,14 @@ struct Actions {
     toggle_fullscreen: bool,
     toggle_mute: bool,
     seek_rel: Option<f64>,
+    /// Live: jump to the live edge (l / End).
+    go_live: bool,
+    /// Live: quality step (v = lower, V = higher).
+    quality: i32,
+    /// Show/hide the Twitch chat panel (c, with --chat).
+    toggle_chat: bool,
+    /// Show/hide the key help overlay (? / F1).
+    toggle_help: bool,
     vol_delta: i32,
     /// Proportional seek from a click/drag on the bar.
     seek_frac: Option<f64>,
@@ -499,6 +526,10 @@ struct RtvApp {
     flash: Option<(String, Instant)>,
     fullscreen: bool,
     title_paused: bool,
+    /// Twitch chat (--chat) and whether its side panel is shown.
+    chat: Option<crate::chat::Chat>,
+    chat_visible: bool,
+    help_visible: bool,
 }
 
 impl RtvApp {
@@ -585,6 +616,18 @@ impl RtvApp {
             if i.key_pressed(Key::PageUp) {
                 a.seek_rel = Some(60.0);
             }
+            if i.key_pressed(Key::L) || i.key_pressed(Key::End) {
+                a.go_live = true;
+            }
+            if i.key_pressed(Key::Questionmark) || i.key_pressed(Key::F1) {
+                a.toggle_help = true;
+            }
+            if i.key_pressed(Key::C) && !i.modifiers.ctrl {
+                a.toggle_chat = true;
+            }
+            if i.key_pressed(Key::V) {
+                a.quality = if i.modifiers.shift { -1 } else { 1 };
+            }
             if i.key_pressed(Key::PageDown) {
                 a.seek_rel = Some(-60.0);
             }
@@ -600,7 +643,7 @@ impl RtvApp {
             if i.key_pressed(Key::F) {
                 a.toggle_fullscreen = true;
             }
-            if i.keys_down.len() > 0 || !i.events.is_empty() {
+            if !i.keys_down.is_empty() || !i.events.is_empty() {
                 // Any key/event brings the OSD back.
                 if i.events.iter().any(|e| matches!(e, egui::Event::Key { .. })) {
                     a.touched = true;
@@ -686,6 +729,25 @@ impl RtvApp {
             let sign = if d >= 0.0 { "+" } else { "-" };
             self.flash_msg(format!("{sign}{} s", d.abs() as i64));
         }
+        if a.quality != 0 {
+            if let Some(label) = crate::hlsdvr::switch_variant(a.quality) {
+                self.flash_msg(format!("Quality: {label}"));
+            }
+        }
+        if let Some(label) = crate::hlsdvr::take_auto_downgrade() {
+            self.flash_msg(format!("Quality: {label} (slow network)"));
+        }
+        if a.toggle_help {
+            self.help_visible = !self.help_visible;
+        }
+        if a.toggle_chat && self.chat.is_some() {
+            self.chat_visible = !self.chat_visible;
+        }
+        if a.go_live && self.core.is_live {
+            // Clamped to the window's upper bound = live edge − cushion.
+            self.core.seek_to(f64::INFINITY);
+            self.flash_msg("LIVE".to_string());
+        }
         if let Some(f) = a.seek_frac {
             self.core.seek_frac(f);
             self.last_activity = Instant::now();
@@ -754,7 +816,22 @@ impl eframe::App for RtvApp {
             return;
         };
 
-        let screen = ctx.content_rect();
+        let mut screen = ctx.content_rect();
+        // Chat side panel first: it takes the right edge and the video,
+        // OSD and bar geometry all use what's left.
+        if let (Some(chat), true) = (self.chat.as_ref(), self.chat_visible) {
+            let r = egui::Panel::right("rtv-chat")
+                .resizable(true)
+                .default_size(320.0)
+                .min_size(180.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(0x18, 0x18, 0x1b))
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(root, |ui| draw_chat(ui, chat));
+            screen.max.x = screen.max.x.min(r.response.rect.min.x).max(screen.min.x + 1.0);
+        }
         let ppp = ctx.pixels_per_point();
         self.relayout(screen, ppp);
 
@@ -973,6 +1050,40 @@ impl eframe::App for RtvApp {
                     }
                 }
 
+                // --- Key help overlay (? / F1) ---
+                if self.help_visible {
+                    let mut rows: Vec<(&str, &str)> = vec![
+                        ("Space / click", "pause / resume"),
+                        ("double click / F", "fullscreen"),
+                        ("← / →", "seek -5 / +5 s"),
+                        ("PgDn / PgUp", "seek -60 / +60 s"),
+                        ("↑ / ↓ / wheel", "volume"),
+                        ("M", "mute"),
+                    ];
+                    if self.core.is_live {
+                        rows.push(("L / End", "back to the live edge"));
+                        rows.push(("V / Shift+V", "lower / raise quality"));
+                    }
+                    if self.chat.is_some() {
+                        rows.push(("C", "show / hide chat"));
+                    }
+                    rows.push(("? / F1", "close this help"));
+                    rows.push(("Q / Esc", "quit"));
+                    let mut job = egui::text::LayoutJob::default();
+                    let f = font(14.0 * k.min(1.4));
+                    job.append("rtv — keys\n\n", 0.0, egui::TextFormat::simple(f.clone(), egui::Color32::WHITE));
+                    for (key, what) in &rows {
+                        job.append(&format!("{key:<18}"), 0.0, egui::TextFormat::simple(egui::FontId::monospace(f.size), egui::Color32::from_rgb(0xFF, 0xD0, 0x60)));
+                        job.append(&format!("{what}\n"), 0.0, egui::TextFormat::simple(f.clone(), egui::Color32::from_gray(0xE0)));
+                    }
+                    let g = painter.layout_job(job);
+                    let pad = egui::vec2(18.0, 14.0) * k;
+                    let size = g.size() + 2.0 * pad;
+                    let rect = egui::Rect::from_center_size(screen.center(), size);
+                    painter.rect_filled(rect, 10.0 * k, egui::Color32::from_black_alpha(210));
+                    painter.galley(rect.min + pad, g, egui::Color32::WHITE);
+                }
+
                 // --- Transient OSD (top-right pill) ---
                 if let Some((msg, t0)) = &self.flash {
                     // Fade out over the last third.
@@ -1047,6 +1158,9 @@ pub fn run(cfg: Config) -> Result<()> {
         flash: None,
         fullscreen: false,
         title_paused: false,
+        chat_visible: cfg.chat.is_some(),
+        help_visible: false,
+        chat: cfg.chat.as_deref().map(crate::chat::Chat::start),
     };
 
     eframe::run_native("rtv", options, Box::new(move |_cc| Ok(Box::new(app)))).map_err(|e| {
@@ -1055,4 +1169,38 @@ pub fn run(cfg: Config) -> Result<()> {
              (terminal mode always works: run rtv without --gui)"
         )
     })
+}
+
+/// The chat panel's contents: channel/status header and the messages,
+/// scrolled to the bottom (stays there unless the user scrolls up).
+fn draw_chat(ui: &mut egui::Ui, chat: &crate::chat::Chat) {
+    use egui::{text::LayoutJob, Color32, FontId, TextFormat};
+    let (status, msgs) = chat.snapshot(200);
+    ui.label(
+        egui::RichText::new(format!("#{} · {}", chat.channel, status))
+            .color(Color32::GRAY)
+            .size(13.0),
+    );
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .show(ui, |ui| {
+            let font = FontId::proportional(14.0);
+            for m in &msgs {
+                let (r, g, b) = m.color;
+                let nick_color = Color32::from_rgb(r, g, b);
+                let mut job = LayoutJob::default();
+                job.wrap.max_width = ui.available_width();
+                let head = if m.action {
+                    format!("* {} ", m.nick)
+                } else {
+                    format!("{}: ", m.nick)
+                };
+                job.append(&head, 0.0, TextFormat::simple(font.clone(), nick_color));
+                let body = if m.action { nick_color } else { Color32::from_gray(0xE6) };
+                job.append(&m.text, 0.0, TextFormat::simple(font.clone(), body));
+                ui.label(job);
+            }
+        });
 }

@@ -37,7 +37,11 @@ def make_fixtures(tmp):
         ["ffmpeg", "-y", "-loglevel", "error",
          "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
          "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-         "-t", "30", "-c:v", "libx264", "-preset", "veryfast",
+         # -g 60: a keyframe every 2 s (YouTube/Twitch-like). Seeks land
+         # on keyframes (mpv style), and libx264's default GOP of 250
+         # frames (8.3 s) made ±5 s seeks land on the same keyframe or
+         # past the end → integration_sync/mouse_seek false failures.
+         "-t", "30", "-c:v", "libx264", "-preset", "veryfast", "-g", "60",
          "-c:a", "aac", "-movflags", "+faststart", h264],
         check=True)
     r = subprocess.run(
@@ -94,6 +98,9 @@ def build_plan(rtv, h264, hevc, quick):
         ("integration_backends_subs",
          [py, t("integration_backends_subs"), rtv], {}, None),
         ("integration_tracks", [py, t("integration_tracks")], {}, None),
+        ("integration_live_hls", [py, t("integration_live_hls"), rtv], {}, None),
+        ("integration_live_hls_noaudio",
+         [py, t("integration_live_hls"), rtv, "--no-audio"], {}, None),
         ("stress_exit_hang", [py, t("stress_exit_hang")],
          {"STRESS_VIDEO": hevc or ""},
          "--quick" if quick else (None if hevc else "ffmpeg lacks libx265")),

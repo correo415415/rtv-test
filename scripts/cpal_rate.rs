@@ -1,4 +1,4 @@
-// Medidor: ¿a qué ritmo consume samples el callback de cpal?
+// Probe: at what rate does the cpal callback consume samples?
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

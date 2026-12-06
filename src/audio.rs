@@ -29,7 +29,7 @@ use ffmpeg::media::Type as MediaType;
 use ffmpeg::software::resampling::context::Context as SwrCtx;
 use ffmpeg::util::frame::audio::Audio as AudioFrame;
 use ffmpeg::{ChannelLayout, ChannelLayoutMask};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -312,7 +312,8 @@ pub fn spawn<P: AsRef<Path>>(
         Some(i) => i,
         None => return Ok(no_audio(clock)),
     };
-    drop(ictx);
+    // The probe context is handed to the decode thread (no second open:
+    // with a URL that was another connect + probe at startup).
 
     // --- Output backend selection ---
     // An explicit preference does NOT fall back to another backend
@@ -350,12 +351,12 @@ pub fn spawn<P: AsRef<Path>>(
 
     let decoder_join = {
         let stop = stop.clone();
-        let path2 = path.clone();
+        let ictx2 = ictx;
         thread::Builder::new()
             .name("rtv-audio-decoder".into())
             .spawn(move || {
                 let _ = audio_decode_loop(
-                    path2,
+                    ictx2,
                     audio_idx,
                     out_sample_rate,
                     out_channels,
@@ -537,7 +538,7 @@ fn open_track(
 
 #[allow(clippy::too_many_arguments)]
 fn audio_decode_loop(
-    path: PathBuf,
+    mut ictx: ffmpeg::format::context::Input,
     audio_idx: usize,
     out_sample_rate: u32,
     out_channels: u16,
@@ -546,11 +547,19 @@ fn audio_decode_loop(
     msg_rx: Receiver<AudioMsg>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut ictx = crate::source::open(&path)?;
     // start_time rebase (Twitch HLS VODs — same base as the video
     // decoder, see source::start_offset): subtracted from frame PTS
     // and added to seek targets.
     let start_offset = crate::source::start_offset(&ictx);
+    let live_hls = crate::hls::is_live_hls(&ictx);
+    // Live: a pending seek/switch (or stop) aborts a read blocked at
+    // the edge (see hls::InterruptGuard).
+    let _interrupt = live_hls.then(|| {
+        let (rx, stop) = (msg_rx.clone(), stop.clone());
+        crate::hls::InterruptGuard::install(&mut ictx, move || {
+            !rx.is_empty() || stop.load(Ordering::Relaxed)
+        })
+    });
     // Index of the ACTIVE track (changes with AudioMsg::Switch).
     let mut active_idx = audio_idx;
     let mut ts = open_track(&ictx, active_idx, out_channels, out_sample_rate)?;
@@ -576,6 +585,9 @@ fn audio_decode_loop(
     // so without this trim the audio would start BEFORE the requested
     // point (up to ~1 s with AAC) — desync after every seek.
     let mut trim_until_pts: Option<f64> = None;
+    // Live hls: skip packets from another timeline after a seek (see
+    // hls::LandingFilter).
+    let mut landing: Option<crate::hls::LandingFilter> = None;
     // At EOF? Park the thread waiting for seek/stop (for backward
     // seeks after the end and for --loop).
     let mut at_eof = false;
@@ -641,7 +653,18 @@ fn audio_decode_loop(
             // = keyframe <= ts, exactly like ffplay.
             let seek_ts =
                 ((target + start_offset) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
-            let _ = ictx.seek(seek_ts, ..=seek_ts);
+            // LIVE HLS: back off so the demuxer (which lands on the
+            // first keyframe with DTS >= the requested point) starts
+            // at or before the target — seeking straight to the video
+            // landing PTS could skip that very keyframe (B-frames:
+            // DTS < PTS) and land the audio a whole GOP (2 s on
+            // Twitch) after the picture. The trim below cuts the
+            // extra samples, so the landing stays sample-accurate.
+            if live_hls {
+                let _ = crate::hls::seek_live_backoff(&mut ictx, seek_ts);
+            } else {
+                let _ = ictx.seek(seek_ts, ..=seek_ts);
+            }
             ts.decoder.flush();
             // Rebuild the resampler: its internal FIFO may hold
             // pre-seek samples that would come out tagged with the
@@ -662,6 +685,7 @@ fn audio_decode_loop(
             while samples_rx_for_drain.try_recv().is_ok() {}
             running_pts = target;
             trim_until_pts = Some(target);
+            landing = live_hls.then(|| crate::hls::LandingFilter::new(target));
             at_eof = false;
             if let Some(log) = dec_log.as_mut() {
                 use std::io::Write as _;
@@ -685,6 +709,18 @@ fn audio_decode_loop(
             Some(Ok((s, p))) => {
                 if s.index() != active_idx {
                     continue;
+                }
+                if let Some(f) = landing.as_mut() {
+                    let tb = s.time_base();
+                    let pts = p.pts().map(|t| {
+                        t as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator())
+                            - start_offset
+                    });
+                    match f.check(pts, true, false) {
+                        crate::hls::LandingVerdict::Drop => continue,
+                        crate::hls::LandingVerdict::Pass => {}
+                        crate::hls::LandingVerdict::Done => landing = None,
+                    }
                 }
                 p
             }
@@ -934,9 +970,14 @@ fn extract_f32_interleaved(frame: &AudioFrame, channels: u16) -> Vec<f32> {
     if bytes.len() < expected_bytes {
         return Vec::new();
     }
-    let mut out = vec![0f32; n];
+    // Reuse a buffer the sink handed back (audio_backend::recycle_channel).
+    let mut out = crate::audio_backend::take_samples_buf();
+    out.reserve(n);
+    // SAFETY: capacity >= n after reserve; the n f32 are fully written
+    // by the copy before set_len (f32 has no invalid bit patterns).
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, expected_bytes);
+        out.set_len(n);
     }
     out
 }

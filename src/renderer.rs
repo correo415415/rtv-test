@@ -32,6 +32,10 @@ pub enum Backend {
     Iterm2,
     Sixel,
     HalfBlocks,
+    /// Unicode braille (U+2800..): 2×4 dots per cell, two truecolor
+    /// colors per cell (fg = "on" dots, bg = the rest). 4× the spatial
+    /// detail of half-blocks for edges and text, same color budget.
+    Braille,
     Ascii,
 }
 
@@ -42,6 +46,7 @@ impl Backend {
             Backend::Iterm2 => "iterm2",
             Backend::Sixel => "sixel",
             Backend::HalfBlocks => "blocks",
+            Backend::Braille => "braille",
             Backend::Ascii => "ascii",
         }
     }
@@ -52,6 +57,7 @@ impl Backend {
             "iterm2" | "iterm" => Backend::Iterm2,
             "sixel" => Backend::Sixel,
             "blocks" | "halfblocks" | "half" => Backend::HalfBlocks,
+            "braille" | "dots" => Backend::Braille,
             "ascii" => Backend::Ascii,
             _ => return None,
         })
@@ -162,6 +168,8 @@ pub struct Renderer {
     sixel_band: Vec<u8>,
     /// Sixel: fixed palette definition (built once).
     sixel_palette: String,
+    /// Sixel: per-scene palette (None = fixed cube, RTV_SIXEL_PALETTE=fixed).
+    sixel_adaptive: Option<Box<AdaptivePalette>>,
     /// iTerm2: buffer for the BMP file built in memory.
     file_buf: Vec<u8>,
     /// Kitty: id of the image currently on screen (double-buffered
@@ -180,6 +188,18 @@ pub struct Renderer {
     /// pixel-exact quality with minimal overhead. Only enabled with
     /// real kitty running locally (see `kitty_shm_available`).
     kitty_shm: Option<u64>,
+    /// Half-blocks: (top, bottom) colors of every cell as last sent,
+    /// row-major over `blocks_geom`. Lets a frame send only the cells
+    /// that changed (see `draw_halfblocks`).
+    blocks_prev: Vec<Cell>,
+    /// While true `draw` paints nothing (the help page owns the video
+    /// area); playback and sync keep running.
+    pub suppressed: bool,
+    /// Reused per-frame cell grid (half-blocks / braille).
+    cells_scratch: Vec<Cell>,
+    /// (ox, oy, cols, rows) the `blocks_prev` cells were painted at;
+    /// None = screen state unknown → full repaint.
+    blocks_geom: Option<(u16, u16, usize, usize)>,
 }
 
 /// Can we use the kitty protocol's shm transport (`t=s`)?
@@ -229,7 +249,31 @@ fn kitty_shm_name(counter: u64) -> String {
 /// identical.
 #[cfg(target_os = "linux")]
 fn kitty_shm_write(name: &str, payload: &[u8]) -> std::io::Result<()> {
-    std::fs::write(format!("/dev/shm/{name}"), payload)
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // Mode 0600 (owner only), like the macOS shm_open path: a plain
+    // fs::write honours the umask (usually 0644) and left every
+    // decoded frame readable by any local user while it sat in
+    // /dev/shm. `create_new` (O_CREAT|O_EXCL) also refuses to follow
+    // a symlink or reuse a file someone else planted under our name
+    // in the world-writable /dev/shm; a leftover from a recycled pid
+    // is unlinked and the create retried once (same as macOS).
+    let path = format!("/dev/shm/{name}");
+    let open = || {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+    };
+    let mut f = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&path)?;
+            open()?
+        }
+        r => r?,
+    };
+    f.write_all(payload)
 }
 
 #[cfg(target_os = "macos")]
@@ -337,6 +381,11 @@ impl Renderer {
             sixel_idx: Vec::new(),
             sixel_band: Vec::new(),
             sixel_palette: build_sixel_palette(),
+            sixel_adaptive: if std::env::var("RTV_SIXEL_PALETTE").as_deref() == Ok("fixed") {
+                None
+            } else {
+                Some(Box::new(AdaptivePalette::new()))
+            },
             file_buf: Vec::new(),
             kitty_live_id: 0,
             kitty_z: Vec::new(),
@@ -345,6 +394,10 @@ impl Renderer {
             } else {
                 None
             },
+            blocks_prev: Vec::new(),
+            suppressed: false,
+            cells_scratch: Vec::new(),
+            blocks_geom: None,
         }
     }
 
@@ -358,6 +411,21 @@ impl Renderer {
 
     pub fn reset_layout_cache(&mut self) {
         self.last_layout = None;
+        self.blocks_geom = None;
+    }
+
+    /// Wipes the whole screen (and every kitty image) right now; the
+    /// next `draw` repaints from scratch. Used when something else
+    /// takes over the video area (help page).
+    pub fn clear_screen<W: Write>(&mut self, out: &mut W) -> Result<()> {
+        out.write_all(b"\x1b[?2026h\x1b[0m\x1b[2J")?;
+        if self.backend == Backend::Kitty {
+            out.write_all(b"\x1b_Ga=d,d=A,q=2;\x1b\\")?;
+            self.kitty_live_id = 0;
+        }
+        out.write_all(b"\x1b[?2026l")?;
+        self.reset_layout_cache();
+        Ok(())
     }
 
     /// Draws `frame` with its top-left corner at cell (col_ox,
@@ -378,7 +446,12 @@ impl Renderer {
         col_ox: u16,
         row_oy: u16,
     ) -> Result<bool> {
-        if max_cols == 0 || max_rows == 0 || frame.width == 0 || frame.height == 0 {
+        if self.suppressed
+            || max_cols == 0
+            || max_rows == 0
+            || frame.width == 0
+            || frame.height == 0
+        {
             return Ok(false);
         }
         // Offsets clamped to the usable area.
@@ -403,6 +476,7 @@ impl Renderer {
         let mut cleared = false;
         if self.last_layout != Some(layout) {
             out.write_all(b"\x1b[2J\x1b[H")?;
+            self.blocks_geom = None; // screen wiped: repaint every cell
             // Layout change (resize/seek with new dims): here we DO
             // delete ALL kitty images — it's a rare event and the
             // whole screen was just cleared anyway.
@@ -421,6 +495,7 @@ impl Renderer {
             Backend::HalfBlocks => {
                 self.draw_halfblocks(out, frame, max_cols, max_rows, col_ox, row_oy)
             }
+            Backend::Braille => self.draw_braille(out, frame, max_cols, max_rows, col_ox, row_oy),
             Backend::Ascii => self.draw_ascii(out, frame, max_cols, max_rows, col_ox, row_oy),
         };
         // ALWAYS close the batch, even if the backend failed — a
@@ -447,44 +522,164 @@ impl Renderer {
             return Ok(()); // corrupt/incomplete frame: skip painting
         }
 
-        self.scratch.clear();
-        let mut last_fg: (u8, u8, u8) = (255, 255, 255);
-        let mut last_bg: (u8, u8, u8) = (0, 0, 0);
-
         // Clipping: visible cell rows and columns within the usable
         // area. 1 cell = 1×2 px in halfblocks.
         let rows = (h / 2).min((max_rows - row_oy) as usize);
         let vis_w = w.min((max_cols - col_ox) as usize);
+        let mut cells = std::mem::take(&mut self.cells_scratch);
+        cells.clear();
         for cy in 0..rows {
-            let term_row = row_oy as usize + cy + 1;
-            let term_col = col_ox as usize + 1;
-            write!(&mut self.scratch, "\x1b[{};{}H", term_row, term_col)?;
-            let mut first_cell = true;
-
-            let y_top = cy * 2;
-            let y_bot = y_top + 1;
-            let row_top = &data[y_top * stride..y_top * stride + stride];
-            let row_bot = &data[y_bot * stride..y_bot * stride + stride];
-
+            let row_top = &data[cy * 2 * stride..];
+            let row_bot = &data[(cy * 2 + 1) * stride..];
             for x in 0..vis_w {
                 let i = x * 3;
-                let fg = (row_top[i], row_top[i + 1], row_top[i + 2]);
-                let bg = (row_bot[i], row_bot[i + 1], row_bot[i + 2]);
-
-                if first_cell || fg != last_fg {
-                    write!(&mut self.scratch, "\x1b[38;2;{};{};{}m", fg.0, fg.1, fg.2)?;
-                    last_fg = fg;
-                }
-                if first_cell || bg != last_bg {
-                    write!(&mut self.scratch, "\x1b[48;2;{};{};{}m", bg.0, bg.1, bg.2)?;
-                    last_bg = bg;
-                }
-                first_cell = false;
-                self.scratch.extend_from_slice(&[0xE2, 0x96, 0x80]);
+                cells.push(Cell {
+                    fg: [row_top[i], row_top[i + 1], row_top[i + 2]],
+                    bg: [row_bot[i], row_bot[i + 1], row_bot[i + 2]],
+                    glyph: Glyph::UpperHalf,
+                });
             }
         }
-        self.scratch.extend_from_slice(b"\x1b[0m");
-        out.write_all(&self.scratch)?;
+        let r = self.paint_cells(out, &cells, vis_w, rows, col_ox, row_oy);
+        self.cells_scratch = cells;
+        r
+    }
+
+    fn draw_braille<W: Write>(
+        &mut self,
+        out: &mut W,
+        frame: &RgbFrame,
+        max_cols: u16,
+        max_rows: u16,
+        col_ox: u16,
+        row_oy: u16,
+    ) -> Result<()> {
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let stride = w * 3;
+        let data = &frame.data;
+        if data.len() < h * stride {
+            return Ok(());
+        }
+        // 1 cell = 2×4 px.
+        let rows = (h / 4).min((max_rows - row_oy) as usize);
+        let vis_w = (w / 2).min((max_cols - col_ox) as usize);
+        let mut cells = std::mem::take(&mut self.cells_scratch);
+        cells.clear();
+        for cy in 0..rows {
+            for cx in 0..vis_w {
+                let mut px = [[0u8; 3]; 8];
+                for (k, p) in px.iter_mut().enumerate() {
+                    let (dx, dy) = (k / 4, k % 4); // column-major, like the dot numbering
+                    let i = (cy * 4 + dy) * stride + (cx * 2 + dx) * 3;
+                    *p = [data[i], data[i + 1], data[i + 2]];
+                }
+                cells.push(braille_cell(&px));
+            }
+        }
+        let r = self.paint_cells(out, &cells, vis_w, rows, col_ox, row_oy);
+        self.cells_scratch = cells;
+        r
+    }
+
+    /// Paints a grid of cells (row-major, `vis_w`×`rows`, top-left at
+    /// col_ox,row_oy) sending only what changed since the last call.
+    ///
+    /// CELL DIFF against the previous frame. Every cell is ~20-40
+    /// bytes of truecolor SGR + glyph; repainting the whole grid each
+    /// frame is what made blocks heavy over ssh / on slow terminals
+    /// even for a static scene. Now only cells that changed are sent:
+    /// each run of changed cells is one cursor move + the cells. Gaps
+    /// of up to GAP unchanged cells inside a run are repainted rather
+    /// than skipped (a CUP costs about as much as a few cells). Safe
+    /// because the video cells are exclusively ours: HUD and subtitles
+    /// live in their own rows, and anything that wipes the screen goes
+    /// through `reset_layout_cache` / the 2J in `draw`, which drops
+    /// `blocks_geom` → full repaint.
+    fn paint_cells<W: Write>(
+        &mut self,
+        out: &mut W,
+        cells: &[Cell],
+        vis_w: usize,
+        rows: usize,
+        col_ox: u16,
+        row_oy: u16,
+    ) -> Result<()> {
+        const GAP: usize = 3;
+        self.scratch.clear();
+        let geom = (col_ox, row_oy, vis_w, rows);
+        // RTV_BLOCKS_FULL=1: always repaint everything (escape hatch
+        // for a terminal that loses cells behind our back).
+        static NO_DIFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let no_diff = *NO_DIFF.get_or_init(|| std::env::var_os("RTV_BLOCKS_FULL").is_some());
+        let full =
+            no_diff || self.blocks_geom != Some(geom) || self.blocks_prev.len() != vis_w * rows;
+        if full {
+            self.blocks_prev.clear();
+            self.blocks_prev.resize(vis_w * rows, Cell::default());
+        }
+        // Colors the terminal has active (None = unknown → must send).
+        let mut cur_fg: Option<[u8; 3]> = None;
+        let mut cur_bg: Option<[u8; 3]> = None;
+        for cy in 0..rows {
+            let row = &cells[cy * vis_w..(cy + 1) * vis_w];
+            let prev_row = &mut self.blocks_prev[cy * vis_w..(cy + 1) * vis_w];
+            let mut x = 0usize;
+            while x < vis_w {
+                // Next changed cell.
+                if !full && row[x] == prev_row[x] {
+                    x += 1;
+                    continue;
+                }
+                // Extend the run while changes keep coming within GAP.
+                let start = x;
+                let mut end = x + 1; // exclusive
+                let mut probe = end;
+                while probe < vis_w && probe - end <= GAP {
+                    if full || row[probe] != prev_row[probe] {
+                        end = probe + 1;
+                    }
+                    probe += 1;
+                }
+                write!(
+                    &mut self.scratch,
+                    "\x1b[{};{}H",
+                    row_oy as usize + cy + 1,
+                    col_ox as usize + start + 1
+                )?;
+                for (c, prev) in row[start..end].iter().zip(prev_row[start..end].iter_mut()) {
+                    // A blank cell only shows its background: its fg
+                    // doesn't matter (and isn't sent).
+                    if c.glyph != Glyph::Blank && cur_fg != Some(c.fg) {
+                        write!(&mut self.scratch, "\x1b[38;2;{};{};{}m", c.fg[0], c.fg[1], c.fg[2])?;
+                        cur_fg = Some(c.fg);
+                    }
+                    if cur_bg != Some(c.bg) {
+                        write!(&mut self.scratch, "\x1b[48;2;{};{};{}m", c.bg[0], c.bg[1], c.bg[2])?;
+                        cur_bg = Some(c.bg);
+                    }
+                    match c.glyph {
+                        Glyph::UpperHalf => self.scratch.extend_from_slice("▀".as_bytes()),
+                        Glyph::Blank => self.scratch.push(b' '),
+                        Glyph::Braille(bits) => {
+                            let cp = 0x2800u32 + bits as u32;
+                            self.scratch.extend_from_slice(&[
+                                0xE2,
+                                0x80 | ((cp >> 6) & 0x3F) as u8,
+                                0x80 | (cp & 0x3F) as u8,
+                            ]);
+                        }
+                    }
+                    *prev = *c;
+                }
+                x = end;
+            }
+        }
+        self.blocks_geom = Some(geom);
+        if !self.scratch.is_empty() {
+            self.scratch.extend_from_slice(b"\x1b[0m");
+            out.write_all(&self.scratch)?;
+        }
         Ok(())
     }
 
@@ -713,7 +908,7 @@ impl Renderer {
         fb.extend_from_slice(&0u32.to_le_bytes());
         for y in (0..vis_h).rev() {
             let row = &frame.data[y * stride..y * stride + vis_w * 3];
-            for px in row.chunks_exact(3) {
+            for px in row.as_chunks::<3>().0 {
                 fb.extend_from_slice(&[px[2], px[1], px[0]]); // RGB→BGR
             }
             for _ in vis_w * 3..row_bytes {
@@ -746,8 +941,10 @@ impl Renderer {
     /// Sixel — a real encoder (DCS `ESC P q … ESC \`).
     ///
     /// Strategy:
-    ///   * FIXED palette of 252 registers (6×7×6 RGB cube, extra
-    ///     levels on green: the eye is more sensitive to it).
+    ///   * PER-SCENE palette (`AdaptivePalette`: median cut, rebuilt
+    ///     only when the colour histogram changes a lot, so it doesn't
+    ///     flicker) — with `RTV_SIXEL_PALETTE=fixed`, the old FIXED
+    ///     252-register cube (6×7×6, extra levels on green).
     ///     Re-emitted on EVERY frame: xterm uses PRIVATE color
     ///     registers per image (privateColorRegisters, default on)
     ///     and without the palette every frame would render black.
@@ -786,6 +983,25 @@ impl Renderer {
             ((v as u32 * (levels - 1) * 16 + t * 255) / (255 * 16)).min(levels - 1)
         }
         self.sixel_idx.resize(vis_w * vis_h, 0);
+        if let Some(ap) = self.sixel_adaptive.as_deref_mut() {
+            ap.update(&frame.data, w, vis_w, vis_h);
+            for y in 0..vis_h {
+                let row = &frame.data[y * stride..y * stride + vis_w * 3];
+                let dst = &mut self.sixel_idx[y * vis_w..(y + 1) * vis_w];
+                let by = (y & 3) * 4;
+                for x in 0..vis_w {
+                    // ±~6 levels of ordered dither: smooths gradients
+                    // between neighbouring palette entries.
+                    let t = BAYER4[by + (x & 3)] as i32 * 13 / 16 - 6;
+                    let i = x * 3;
+                    dst[x] = ap.index(
+                        (row[i] as i32 + t).clamp(0, 255) as u8,
+                        (row[i + 1] as i32 + t).clamp(0, 255) as u8,
+                        (row[i + 2] as i32 + t).clamp(0, 255) as u8,
+                    );
+                }
+            }
+        } else {
         for y in 0..vis_h {
             let row = &frame.data[y * stride..y * stride + vis_w * 3];
             let dst = &mut self.sixel_idx[y * vis_w..(y + 1) * vis_w];
@@ -798,6 +1014,7 @@ impl Renderer {
                 let b = quant(row[i + 2], 6, t);
                 dst[x] = (r * 42 + g * 6 + b) as u8;
             }
+        }
         }
 
         // --- 2) Emission ---
@@ -813,7 +1030,10 @@ impl Renderer {
         // Raster attributes "Pan;Pad;Ph;Pv" help the terminal reserve
         // the area.
         write!(&mut self.scratch, "\x1bP0;1;0q\"1;1;{};{}", vis_w, vis_h)?;
-        self.scratch.extend_from_slice(self.sixel_palette.as_bytes());
+        match self.sixel_adaptive.as_deref() {
+            Some(ap) => self.scratch.extend_from_slice(ap.palette_str.as_bytes()),
+            None => self.scratch.extend_from_slice(self.sixel_palette.as_bytes()),
+        }
 
         // Per-color masks for the band: [color][column], bits 0-5.
         self.sixel_band.resize(256 * vis_w, 0);
@@ -924,6 +1144,257 @@ impl Renderer {
     }
 }
 
+/// One character cell of the text backends (half-blocks, braille).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Cell {
+    fg: [u8; 3],
+    bg: [u8; 3],
+    glyph: Glyph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Glyph {
+    /// "▀": fg = top pixel, bg = bottom pixel.
+    UpperHalf,
+    /// A space: the cell is a flat bg color.
+    #[default]
+    Blank,
+    /// U+2800 + dot bits (bit 0..7 = dots 1..8).
+    Braille(u8),
+}
+
+/// 8 pixels of a 2×4 block (column-major: left column top→bottom,
+/// then right column) → braille cell. Two-color quantization: pixels
+/// brighter than the block's mean luma are "on" dots painted in their
+/// average color (fg), the rest give the bg. Nearly flat blocks become
+/// a blank cell with the mean color: no dot noise in smooth areas.
+fn braille_cell(px: &[[u8; 3]; 8]) -> Cell {
+    // Unicode dot numbering → bit, for our column-major order.
+    const BIT: [u8; 8] = [0x01, 0x02, 0x04, 0x40, 0x08, 0x10, 0x20, 0x80];
+    let luma = |p: &[u8; 3]| (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
+    let l: [u32; 8] = std::array::from_fn(|k| luma(&px[k]));
+    let (mn, mx) = (*l.iter().min().unwrap(), *l.iter().max().unwrap());
+    let avg = |sel: &dyn Fn(usize) -> bool| -> [u8; 3] {
+        let (mut acc, mut n) = ([0u32; 3], 0u32);
+        for (k, p) in px.iter().enumerate() {
+            if sel(k) {
+                for c in 0..3 {
+                    acc[c] += p[c] as u32;
+                }
+                n += 1;
+            }
+        }
+        let n = n.max(1);
+        [(acc[0] / n) as u8, (acc[1] / n) as u8, (acc[2] / n) as u8]
+    };
+    if mx - mn < 24 {
+        return Cell { fg: [0; 3], bg: avg(&|_| true), glyph: Glyph::Blank };
+    }
+    let mean = l.iter().sum::<u32>() / 8;
+    let mut bits = 0u8;
+    for k in 0..8 {
+        if l[k] > mean {
+            bits |= BIT[k];
+        }
+    }
+    Cell {
+        fg: avg(&|k| l[k] > mean),
+        bg: avg(&|k| l[k] <= mean),
+        glyph: Glyph::Braille(bits),
+    }
+}
+
+/// Per-scene sixel palette.
+///
+/// A 4-bit/channel histogram of a subsample of each frame is compared
+/// with the one the current palette was built from; past a threshold
+/// (scene change, or a slow drift adding up) the palette is rebuilt
+/// with median cut (≤255 entries). Rebuilding only on real changes
+/// keeps colours from shimmering between frames — the reason the
+/// encoder used a fixed cube until now. Pixels map through a lazy
+/// 5:5:5 → index table (filled on first use of each cell, reset on
+/// rebuild), so the per-pixel cost stays a table lookup.
+struct AdaptivePalette {
+    colors: Vec<[u8; 3]>,
+    /// Normalized histogram the palette was built from (4096 bins).
+    built_hist: Vec<f32>,
+    hist: Vec<u32>,
+    lut: Vec<u8>,
+    palette_str: String,
+}
+
+const LUT_EMPTY: u8 = 255;
+
+impl AdaptivePalette {
+    fn new() -> Self {
+        AdaptivePalette {
+            colors: Vec::new(),
+            built_hist: vec![0.0; 4096],
+            hist: vec![0; 4096],
+            lut: vec![LUT_EMPTY; 32768],
+            palette_str: String::new(),
+        }
+    }
+
+    /// Rebuilds the palette if the frame's colours moved away from it.
+    fn update(&mut self, data: &[u8], w: usize, vis_w: usize, vis_h: usize) {
+        self.hist.fill(0);
+        let step = ((vis_w * vis_h / 20_000) as f64).sqrt().max(1.0) as usize;
+        let mut n = 0u32;
+        for y in (0..vis_h).step_by(step) {
+            for x in (0..vis_w).step_by(step) {
+                let i = (y * w + x) * 3;
+                let bin = ((data[i] as usize >> 4) << 8)
+                    | ((data[i + 1] as usize >> 4) << 4)
+                    | (data[i + 2] as usize >> 4);
+                self.hist[bin] += 1;
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        let inv = 1.0 / n as f32;
+        let dist: f32 = self
+            .hist
+            .iter()
+            .zip(&self.built_hist)
+            .map(|(&h, &b)| (h as f32 * inv - b).abs())
+            .sum();
+        // L1 distance in 0..2. 0.5 ≈ a quarter of the picture changed
+        // colour: a cut, or enough drift to be worth a new palette.
+        if !self.colors.is_empty() && dist < 0.5 {
+            return;
+        }
+        for (b, &h) in self.built_hist.iter_mut().zip(&self.hist) {
+            *b = h as f32 * inv;
+        }
+        self.colors = median_cut(&self.hist, 255);
+        self.lut.fill(LUT_EMPTY);
+        use std::fmt::Write as _;
+        self.palette_str.clear();
+        for (i, c) in self.colors.iter().enumerate() {
+            let _ = write!(
+                self.palette_str,
+                "#{};2;{};{};{}",
+                i,
+                c[0] as u32 * 100 / 255,
+                c[1] as u32 * 100 / 255,
+                c[2] as u32 * 100 / 255
+            );
+        }
+    }
+
+    #[inline]
+    fn index(&mut self, r: u8, g: u8, b: u8) -> u8 {
+        let key = ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3);
+        let v = self.lut[key];
+        if v != LUT_EMPTY {
+            return v;
+        }
+        // Nearest palette entry to the cell centre (weighted RGB:
+        // green counts most, like the eye).
+        let (cr, cg, cb) = (
+            ((r as i32 >> 3) << 3) + 4,
+            ((g as i32 >> 3) << 3) + 4,
+            ((b as i32 >> 3) << 3) + 4,
+        );
+        let mut best = (i32::MAX, 0u8);
+        for (i, c) in self.colors.iter().enumerate() {
+            let dr = c[0] as i32 - cr;
+            let dg = c[1] as i32 - cg;
+            let db = c[2] as i32 - cb;
+            let d = 3 * dr * dr + 4 * dg * dg + 2 * db * db;
+            if d < best.0 {
+                best = (d, i as u8);
+            }
+        }
+        self.lut[key] = best.1;
+        best.1
+    }
+}
+
+/// Median cut over a 4096-bin (4:4:4) histogram → up to `max` colours
+/// (weighted means of each box).
+fn median_cut(hist: &[u32], max: usize) -> Vec<[u8; 3]> {
+    // (r, g, b, weight) of each non-empty bin, at the bin centre.
+    let mut pts: Vec<([u8; 3], u32)> = hist
+        .iter()
+        .enumerate()
+        .filter(|(_, &h)| h > 0)
+        .map(|(i, &h)| {
+            (
+                [
+                    ((i >> 8) as u8) << 4 | 8,
+                    (((i >> 4) & 15) as u8) << 4 | 8,
+                    ((i & 15) as u8) << 4 | 8,
+                ],
+                h,
+            )
+        })
+        .collect();
+    if pts.is_empty() {
+        return vec![[0, 0, 0]];
+    }
+    // Boxes as ranges into `pts`.
+    let mut boxes: Vec<(usize, usize)> = vec![(0, pts.len())];
+    let range = |p: &[([u8; 3], u32)], ch: usize| {
+        let (lo, hi) = p
+            .iter()
+            .fold((255u8, 0u8), |(lo, hi), (c, _)| (lo.min(c[ch]), hi.max(c[ch])));
+        hi.saturating_sub(lo)
+    };
+    while boxes.len() < max {
+        // Split the box with the largest (range × weight^0.5): big,
+        // populated boxes first, without starving rare saturated ones.
+        let mut pick: Option<(usize, usize, f64)> = None;
+        for (bi, &(a, b)) in boxes.iter().enumerate() {
+            if b - a < 2 {
+                continue;
+            }
+            let p = &pts[a..b];
+            let (ch, r) = (0..3).map(|ch| (ch, range(p, ch))).max_by_key(|&(_, r)| r).unwrap();
+            if r == 0 {
+                continue;
+            }
+            let wsum: u64 = p.iter().map(|(_, w)| *w as u64).sum();
+            let score = r as f64 * (wsum as f64).sqrt();
+            if pick.is_none_or(|(_, _, s)| score > s) {
+                pick = Some((bi, ch, score));
+            }
+        }
+        let Some((bi, ch, _)) = pick else { break };
+        let (a, b) = boxes[bi];
+        let p = &mut pts[a..b];
+        p.sort_unstable_by_key(|(c, _)| c[ch]);
+        let total: u64 = p.iter().map(|(_, w)| *w as u64).sum();
+        let mut acc = 0u64;
+        let mut cut = 1;
+        for (k, (_, w)) in p.iter().enumerate() {
+            acc += *w as u64;
+            if acc * 2 >= total {
+                cut = (k + 1).clamp(1, p.len() - 1);
+                break;
+            }
+        }
+        boxes[bi] = (a, a + cut);
+        boxes.push((a + cut, b));
+    }
+    boxes
+        .iter()
+        .map(|&(a, b)| {
+            let (mut s, mut n) = ([0u64; 3], 0u64);
+            for (c, w) in &pts[a..b] {
+                for ch in 0..3 {
+                    s[ch] += c[ch] as u64 * *w as u64;
+                }
+                n += *w as u64;
+            }
+            [(s[0] / n) as u8, (s[1] / n) as u8, (s[2] / n) as u8]
+        })
+        .collect()
+}
+
 /// Fixed sixel palette: 6×7×6 RGB cube (252 registers). The green
 /// axis gets 7 levels (eye sensitivity). Values use the 0..100 scale
 /// the protocol requires (`#n;2;r;g;b`). Built once and re-emitted
@@ -1004,7 +1475,7 @@ pub fn draw_hud_two_lines(
 /// are wide (2 cells) while █/░/▶/⏸/· are 1; counting "1 cell per
 /// char" made the actual line overflow `cols` — autowrap+scroll on
 /// the last row.
-fn truncate_to_width(s: &str, max_width: usize) -> (String, usize) {
+pub(crate) fn truncate_to_width(s: &str, max_width: usize) -> (String, usize) {
     use unicode_width::UnicodeWidthChar;
     let mut out = String::with_capacity(s.len());
     let mut width = 0usize;
@@ -1017,4 +1488,218 @@ fn truncate_to_width(s: &str, max_width: usize) -> (String, usize) {
         width += cw;
     }
     (out, width)
+}
+
+// ---------------------------------------------------------------- test --
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::RgbFrame;
+
+    /// Minimal terminal for the half-blocks output: CUP, truecolor
+    /// SGR and "▀" cells → grid of (fg, bg).
+    fn apply(grid: &mut [Vec<[u8; 6]>], bytes: &[u8]) {
+        let s = std::str::from_utf8(bytes).unwrap();
+        let (mut row, mut col) = (0usize, 0usize);
+        let (mut fg, mut bg) = ([0u8; 3], [0u8; 3]);
+        let mut it = s.chars().peekable();
+        while let Some(c) = it.next() {
+            if c == '\x1b' {
+                // ESC [ params final
+                assert_eq!(it.next(), Some('['));
+                let mut p = String::new();
+                let fin = loop {
+                    let ch = it.next().unwrap();
+                    if ch.is_ascii_alphabetic() {
+                        break ch;
+                    }
+                    p.push(ch);
+                };
+                let n: Vec<u32> = p.trim_start_matches('?').split(';').filter_map(|x| x.parse().ok()).collect();
+                match fin {
+                    'H' => {
+                        row = n.first().copied().unwrap_or(1) as usize - 1;
+                        col = n.get(1).copied().unwrap_or(1) as usize - 1;
+                    }
+                    'm' if n.len() == 5 && n[0] == 38 => fg = [n[2] as u8, n[3] as u8, n[4] as u8],
+                    'm' if n.len() == 5 && n[0] == 48 => bg = [n[2] as u8, n[3] as u8, n[4] as u8],
+                    _ => {}
+                }
+            } else if c == '▀' {
+                grid[row][col] = [fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]];
+                col += 1;
+            }
+        }
+    }
+
+    fn frame(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> RgbFrame {
+        let mut data = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                data.extend_from_slice(&f(x, y));
+            }
+        }
+        RgbFrame { width: w, height: h, pts: 0.0, serial: 0, data }
+    }
+
+    #[test]
+    fn halfblocks_diff_matches_full_repaint_and_sends_less() {
+        let (w, h) = (40u32, 20u32);
+        let a = frame(w, h, |x, y| [(x * 6) as u8, (y * 12) as u8, 50]);
+        // B: same picture with a small moving patch and a scattered
+        // change (exercises runs, gaps and SGR state across runs).
+        let b = frame(w, h, |x, y| {
+            if (5..9).contains(&x) && (4..8).contains(&y) || (x == 30 && y == 15) || (x == 33 && y == 15) {
+                [255, 0, 0]
+            } else {
+                [(x * 6) as u8, (y * 12) as u8, 50]
+            }
+        });
+        let mut grid = vec![vec![[0u8; 6]; 60]; 30];
+        let mut r = Renderer::new(Backend::HalfBlocks);
+        let mut out = Vec::new();
+        r.draw(&mut out, &a, 60, 30, 2, 1).unwrap();
+        apply(&mut grid, &out);
+        let full_len = out.len();
+        let mut out2 = Vec::new();
+        r.draw(&mut out2, &b, 60, 30, 2, 1).unwrap();
+        apply(&mut grid, &out2);
+        // Reference: B painted from scratch.
+        let mut ref_grid = vec![vec![[0u8; 6]; 60]; 30];
+        let mut r2 = Renderer::new(Backend::HalfBlocks);
+        let mut out3 = Vec::new();
+        r2.draw(&mut out3, &b, 60, 30, 2, 1).unwrap();
+        apply(&mut ref_grid, &out3);
+        assert_eq!(grid, ref_grid);
+        assert!(out2.len() * 5 < full_len, "diff {} vs full {}", out2.len(), full_len);
+        // Identical frame → nothing but the sync batch markers.
+        let mut out4 = Vec::new();
+        r.draw(&mut out4, &b, 60, 30, 2, 1).unwrap();
+        assert_eq!(out4, b"\x1b[?2026h\x1b[?2026l");
+        // After a layout reset everything is repainted again.
+        r.reset_layout_cache();
+        let mut out5 = Vec::new();
+        r.draw(&mut out5, &b, 60, 30, 2, 1).unwrap();
+        assert!(out5.len() > full_len / 2);
+    }
+
+    /// Like `apply`, but keeps the glyph too (braille / blank cells).
+    /// (glyph, fg, bg) of one emulated cell.
+    type GlyphCell = (char, [u8; 3], [u8; 3]);
+
+    fn apply_glyphs(grid: &mut [Vec<GlyphCell>], bytes: &[u8]) {
+        let s = std::str::from_utf8(bytes).unwrap();
+        let (mut row, mut col) = (0usize, 0usize);
+        let (mut fg, mut bg) = ([0u8; 3], [0u8; 3]);
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c == '\x1b' {
+                assert_eq!(it.next(), Some('['));
+                let mut p = String::new();
+                let fin = loop {
+                    let ch = it.next().unwrap();
+                    if ch.is_ascii_alphabetic() {
+                        break ch;
+                    }
+                    p.push(ch);
+                };
+                let n: Vec<u32> = p.trim_start_matches('?').split(';').filter_map(|x| x.parse().ok()).collect();
+                match fin {
+                    'H' => {
+                        row = n.first().copied().unwrap_or(1) as usize - 1;
+                        col = n.get(1).copied().unwrap_or(1) as usize - 1;
+                    }
+                    'm' if n.len() == 5 && n[0] == 38 => fg = [n[2] as u8, n[3] as u8, n[4] as u8],
+                    'm' if n.len() == 5 && n[0] == 48 => bg = [n[2] as u8, n[3] as u8, n[4] as u8],
+                    _ => {}
+                }
+            } else {
+                // A blank's fg is irrelevant: normalize it.
+                grid[row][col] = (c, if c == ' ' { [0; 3] } else { fg }, bg);
+                col += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_sixel_palette() {
+        // Two flat colours: both land (almost) exactly in the palette,
+        // and a similar frame doesn't trigger a rebuild.
+        let (w, h) = (64usize, 32usize);
+        let mut data = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let c = if x < w / 2 { [200, 30, 40] } else { [20, 90, 220] };
+                data[(y * w + x) * 3..(y * w + x) * 3 + 3].copy_from_slice(&c);
+            }
+        }
+        let mut ap = AdaptivePalette::new();
+        ap.update(&data, w, w, h);
+        let i0 = ap.index(200, 30, 40) as usize;
+        let c0 = ap.colors[i0];
+        let i1 = ap.index(20, 90, 220) as usize;
+        let c1 = ap.colors[i1];
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 8);
+        assert!(near(c0, [200, 30, 40]), "{c0:?}");
+        assert!(near(c1, [20, 90, 220]), "{c1:?}");
+        let before = ap.palette_str.clone();
+        data[0] = 0; // a tiny change: same palette
+        ap.update(&data, w, w, h);
+        assert_eq!(ap.palette_str, before);
+        // A cut to a different scene rebuilds it.
+        data.iter_mut().for_each(|v| *v = 255 - *v);
+        ap.update(&data, w, w, h);
+        assert_ne!(ap.palette_str, before);
+        // Many colours: capped at 255 registers (index 255 = LUT empty).
+        let grad: Vec<u8> = (0..256 * 256).flat_map(|i| [(i % 256) as u8, (i / 256) as u8, 128]).collect();
+        let mut ap = AdaptivePalette::new();
+        ap.update(&grad, 256, 256, 256);
+        assert!(ap.colors.len() <= 255 && ap.colors.len() > 200, "{}", ap.colors.len());
+    }
+
+    #[test]
+    fn braille_cell_dots_and_colors() {
+        let flat = [[100u8, 100, 100]; 8];
+        assert_eq!(braille_cell(&flat).glyph, Glyph::Blank);
+        // Left column white, right column black → dots 1,2,3,7.
+        let mut px = [[0u8; 3]; 8];
+        for p in px.iter_mut().take(4) {
+            *p = [255, 255, 255];
+        }
+        let c = braille_cell(&px);
+        assert_eq!(c.glyph, Glyph::Braille(0x47));
+        assert_eq!((c.fg, c.bg), ([255; 3], [0; 3]));
+        // Bottom row bright → dots 7 and 8.
+        let mut px = [[10u8; 3]; 8];
+        px[3] = [200, 0, 0];
+        px[7] = [200, 0, 0];
+        assert_eq!(braille_cell(&px).glyph, Glyph::Braille(0xC0));
+    }
+
+    #[test]
+    fn braille_diff_matches_full_repaint() {
+        let (w, h) = (80u32, 40u32);
+        let base = |x: u32, y: u32| if (x / 3 + y / 5).is_multiple_of(2) { [220, 200, 40] } else { [(x * 3) as u8, 30, (y * 6) as u8] };
+        let a = frame(w, h, base);
+        let b = frame(w, h, |x, y| if (10..17).contains(&x) && (8..15).contains(&y) { [0, 0, 255] } else { base(x, y) });
+        let mut grid = vec![vec![(' ', [0u8; 3], [0u8; 3]); 60]; 30];
+        let mut r = Renderer::new(Backend::Braille);
+        let mut out = Vec::new();
+        r.draw(&mut out, &a, 60, 30, 3, 2).unwrap();
+        apply_glyphs(&mut grid, &out);
+        let full_len = out.len();
+        let mut out2 = Vec::new();
+        r.draw(&mut out2, &b, 60, 30, 3, 2).unwrap();
+        apply_glyphs(&mut grid, &out2);
+        let mut ref_grid = vec![vec![(' ', [0u8; 3], [0u8; 3]); 60]; 30];
+        let mut out3 = Vec::new();
+        Renderer::new(Backend::Braille).draw(&mut out3, &b, 60, 30, 3, 2).unwrap();
+        apply_glyphs(&mut ref_grid, &out3);
+        assert_eq!(grid, ref_grid);
+        assert!(out2.len() * 4 < full_len, "diff {} vs full {}", out2.len(), full_len);
+        // 80×40 px → 40×10 cells, braille glyphs present.
+        assert!(ref_grid[2..12].iter().flatten().any(|c| ('\u{2801}'..='\u{28FF}').contains(&c.0)));
+    }
+
 }

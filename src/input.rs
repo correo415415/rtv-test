@@ -25,6 +25,15 @@ pub enum Cmd {
     /// on the HUD progress bar it becomes a proportional seek,
     /// anywhere else it is ignored.
     MouseClick(u16, u16),
+    /// Live stream: jump to the live edge (keeping the live cushion),
+    /// like the web player's "LIVE" button. Ignored on VOD.
+    GoLive,
+    /// Show/hide the Twitch chat panel (`c`, with --chat).
+    ToggleChat,
+    /// Show/hide the key help page (`?` / F1).
+    ToggleHelp,
+    /// Live HLS: step the downloaded quality (+1 = lower, -1 = higher).
+    CycleQuality(i32),
     None,
 }
 
@@ -50,6 +59,9 @@ pub fn poll_command() -> std::io::Result<Vec<Cmd>> {
                     (KeyCode::Char(' '), _) => Cmd::TogglePause,
                     (KeyCode::Left, _) => Cmd::SeekRel(-5.0),
                     (KeyCode::Right, _) => Cmd::SeekRel(5.0),
+                    (KeyCode::Char('l'), _) | (KeyCode::End, _) => Cmd::GoLive,
+                    (KeyCode::Char('v'), _) => Cmd::CycleQuality(1),
+                    (KeyCode::Char('V'), _) => Cmd::CycleQuality(-1),
                     (KeyCode::Up, _) => Cmd::VolumeDelta(5),
                     (KeyCode::Down, _) => Cmd::VolumeDelta(-5),
                     // Runtime track switching, mpv style: `#` cycles
@@ -57,6 +69,8 @@ pub fn poll_command() -> std::io::Result<Vec<Cmd>> {
                     // friendlier alias for audio.
                     (KeyCode::Char('a'), _) | (KeyCode::Char('#'), _) => Cmd::CycleAudio(1),
                     (KeyCode::Char('A'), _) => Cmd::CycleAudio(-1),
+                    (KeyCode::Char('c'), m) if !m.contains(KeyModifiers::CONTROL) => Cmd::ToggleChat,
+                    (KeyCode::Char('?'), _) | (KeyCode::F(1), _) => Cmd::ToggleHelp,
                     (KeyCode::Char('j'), _) => Cmd::CycleSubs(1),
                     (KeyCode::Char('J'), _) => Cmd::CycleSubs(-1),
                     _ => Cmd::None,

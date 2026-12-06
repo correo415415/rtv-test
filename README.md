@@ -59,7 +59,7 @@ The comparison below was verified against mpv's actual source code
 | Kitty graphics transfer | shm locally; plain base64 over ssh (no compression) | shm locally; **zlib `o=z`** over ssh (~10× less traffic than raw base64) |
 | Kitty protocol overhead | `q=2`, `m=1` chunking (same as rtv) | `q=2`, `m=1` chunking |
 | Cell-size detection | `ioctl(TIOCGWINSZ)` only — no pixel info over ssh | `ioctl` + CSI `16t`/`14t` probe — full resolution over ssh too |
-| Sixel dithering | libsixel, dynamic per-frame histogram palette | fixed 6×7×6 palette + ordered Bayer (cheaper per frame) |
+| Sixel dithering | libsixel, dynamic per-frame histogram palette | per-scene median-cut palette (rebuilt only on scene changes) + ordered Bayer |
 | Stripped binary | ~40 MB | ~1.1 MB (dynamic FFmpeg) |
 | Master clock | audio (libmpv) | audio (cpal), or monotonic without audio |
 | Render resolution | fixed per vo | adaptive to the real cell size |
@@ -95,12 +95,15 @@ look better on some content at a higher CPU cost.
   (event-interruptible inter-frame wait + immediate rescale of the frame
   on screen), and the decoder retargets `sws_scale` without draining its
   pre-decode cushion or losing sync.
-- **Five rendering backends** with auto-detection: Kitty graphics protocol
-  (real pixels, zlib-compressed; Kitty/Ghostty/WezTerm), **iTerm2 inline
-  images** (OSC 1337, in-memory BMP — also over ssh via `LC_TERMINAL`),
-  real **Sixel** (fixed 6×7×6 palette + ordered Bayer dithering + RLE;
-  mlterm/foot/contour/xterm `-ti vt340`), truecolor half-blocks (`▀`, 2 px
-  per cell) and ASCII.
+- **Six rendering backends** with auto-detection (environment variables
+  first; terminals they don't identify — over ssh, in a container — are
+  asked directly with a kitty graphics query + DA1): Kitty graphics
+  protocol (real pixels, zlib-compressed; Kitty/Ghostty/WezTerm),
+  **iTerm2 inline images** (OSC 1337, in-memory BMP — also over ssh via
+  `LC_TERMINAL`), real **Sixel** (per-scene median-cut palette + ordered
+  Bayer dithering + RLE; mlterm/foot/contour/xterm `-ti vt340`),
+  truecolor half-blocks (`▀`, 2 px per cell), truecolor **braille**
+  (`⣿`, 2×4 dots per cell, two colors per cell) and ASCII.
 - **A windowed GUI too**: `rtv --gui video.mp4` opens a native window
   (winit + wgpu + egui) with the same playback core as the terminal —
   same clocks, same sync engine, same seek protocol — plus an on-screen
@@ -267,7 +270,7 @@ rtv movie.mkv --audio-file directors_commentary.m4a
 |---|---|
 | `--gui` | Open in a native window (winit + wgpu + egui) instead of the terminal — same playback engine, on-screen HUD with clickable progress bar and fullscreen |
 | `--info` | Does NOT play: prints the file's information — name, size, date, format, duration, bitrate, metadata, video track (codec, resolution + `1080p/4K…` label, fps), every audio track (codec, channels, Hz, language) and subtitle track (language, text/bitmap), and chapters. Pipeable output (no ANSI if stdout is not a terminal) |
-| `--backend <kitty\|iterm2\|sixel\|blocks\|ascii>` | Force a backend (auto-detected by default) |
+| `--backend <kitty\|iterm2\|sixel\|blocks\|braille\|ascii>` | Force a backend (auto-detected by default) |
 | `--scale <0.1..1.0>` | Cap the render resolution. Useful on 4K terminals where software decode can't keep up |
 | `--loop-video` | Restart when the end is reached |
 | `--stats` | Telemetry in the HUD: backend, resolution, cell size, shown/decoded FPS and drops (without the flag the HUD stays clean: transport + volume) |
@@ -281,7 +284,30 @@ rtv movie.mkv --audio-file directors_commentary.m4a
 | `--ytdl` | Force resolution through yt-dlp for ANY URL (the big sites — YouTube, Twitch, Vimeo, Dailymotion — are detected automatically, no flag needed) |
 | `--ytdl-format <FMT>` | Format requested from yt-dlp (its `-f` syntax). Default `bv*[height<=?1080]+ba/b`: best video ≤1080p + best audio as separate streams (dual input), with fallback to muxed. `b` forces muxed (a single connection) |
 | `--audio-file <file\|URL>` | Play the AUDIO from another file/URL (dual input), like mpv's `--audio-file`. Takes priority over yt-dlp's separate audio |
+| `--chat` | Live Twitch channels (`twitch.tv/<channel>`): show the chat in a side panel (anonymous, read-only IRC; control characters are stripped so chat text can never inject escape sequences). `c` toggles it |
 | `--verbose` | Keep FFmpeg logs on stderr (debugging) and list the compiled hwaccels |
+
+### Config file
+
+Default options can live in `~/.config/rtv/config.toml`
+(`$XDG_CONFIG_HOME/rtv/config.toml`; Windows: `%APPDATA%\rtv\config.toml`;
+another path with `RTV_CONFIG=path`, none with `RTV_CONFIG=none`). Keys
+are the long option names; the command line always wins:
+
+```toml
+backend = "kitty"
+scale = 0.8
+hwdec = "none"
+alang = "spa"
+slang = "spa"
+chat = true
+ytdl-format = "bv*[height<=?720]+ba/b"
+```
+
+Accepted keys: `backend`, `scale`, `loop-video`, `stats`, `no-audio`,
+`audio-backend`, `hwdec`, `alang`, `slang`, `ytdl`, `ytdl-format`,
+`chat`, `verbose` (and `gui` in GUI builds). Unknown keys and bad values
+are reported as warnings; they never stop playback.
 
 ### Backend comparison (quality / speed)
 
@@ -293,8 +319,9 @@ Measured with `tests/bench_backends.py` (testsrc2 1280×720@30, 100×30 pty,
 | `kitty` local | real pixels (the best) | **0.06** (shm `t=s`) | ~40 % | kitty on local Linux or macOS |
 | `kitty`  | real pixels (the best) | 129 (zlib `o=z`) | 69 % | Kitty, Ghostty, WezTerm (and over ssh) |
 | `iterm2` | real pixels | 1331 | 40 % | iTerm2 (and over ssh via `LC_TERMINAL`) |
-| `sixel`  | pixels, 252-color palette + dithering | 178 | 91 % | mlterm, foot, contour, xterm `-ti vt340` |
+| `sixel`  | pixels, per-scene 255-color palette + dithering | 82 | 39 % | mlterm, foot, contour, xterm `-ti vt340` |
 | `blocks` | 1×2 px/cell (`▀` truecolor) | 32 | 20 % | any truecolor terminal |
+| `braille` | 2×4 dots/cell, 2 colors per cell | 13 | 8 % | any truecolor terminal with a braille-capable font |
 | `ascii`  | 1×2 px/cell, coarse color | 2 | 18 % | anything |
 
 Quick takeaways:
@@ -318,10 +345,17 @@ Quick takeaways:
 - **blocks** is the universal fallback: it works on any truecolor
   terminal (Windows Terminal, gnome-terminal, alacritty, konsole…) at
   minimal cost.
-- **sixel** re-encodes the whole image every frame and dithering is
-  expensive: it's the most CPU-intensive backend. rtv's fixed palette +
-  Bayer is cheaper per frame than mpv's libsixel dynamic palette, at the
-  cost of slightly less faithful colors on some content.
+- **sixel** re-encodes the whole image every frame: it's the most
+  CPU-intensive backend. The palette is built per scene (median cut over
+  a coarse histogram, rebuilt only when the colors change a lot, so it
+  doesn't shimmer) and pixels map through a lazy lookup table; versus the
+  old fixed 6×7×6 cube it halves the bytes on testsrc2 (82 vs 177
+  KB/frame) with less CPU and visibly smoother gradients.
+  `RTV_SIXEL_PALETTE=fixed` brings the fixed cube back.
+- **braille** packs 2×4 dots per cell with a foreground/background color
+  pair per cell (the dots split the cell's pixels by luminance): 4× the
+  detail of `blocks` for edges and text in the picture, at the same cost
+  (the per-cell diff between frames applies to both).
 
 ### Hardware decode (`--hwdec`)
 
@@ -371,6 +405,10 @@ even if another H.264 on the same machine uses the GPU.
 | `↑` / `↓` | Volume ±5 (0–200 %) |
 | `a` / `#` (`A` = backwards) | Cycle the AUDIO track live, without interrupting playback (the HUD shows the track in a ~2.5 s OSD) |
 | `j` (`J` = backwards) | Cycle subtitles: off → [external `--sub`] → embedded tracks → off |
+| `l` / `End` | Live: jump back to the live edge |
+| `v` / `V` | Live: lower / raise the quality (the DVR switches variant at the next fragment; it also steps down by itself when fragments arrive slower than real time — `RTV_ABR=0` disables that) |
+| `c` | Show / hide the Twitch chat panel (with `--chat`) |
+| `?` / `F1` | Show / hide the key help (terminal and GUI) |
 | `q` / `Esc` / `Ctrl+C` | Quit |
 | 🖱️ Click / drag on the HUD bar | Jump to that position (proportional seek; dragging scrubs) |
 
@@ -443,8 +481,8 @@ Key pieces:
   the same `playback` core: texture upload, on-screen HUD with
   clickable/scrubbable progress bar, hover timestamps, fullscreen,
   auto-hiding controls.
-- **`renderer.rs`** — the five terminal backends (kitty, iTerm2, Sixel,
-  half-blocks, ascii). All of them clip to the real limits of the video
+- **`renderer.rs`** — the six terminal backends (kitty, iTerm2, Sixel,
+  half-blocks, braille, ascii). All of them clip to the real limits of the video
   area, so a frame with out-of-date dimensions (mid-flight resize) never
   overflows the screen.
 - **`subs.rs`** — softsubs: pure-Rust SRT/ASS parsers for external files
@@ -455,6 +493,27 @@ Key pieces:
 - **`terminfo.rs`** — cell-size probing (CSI `16t`/`14t`) with a 20 ms
   timeout and an allowlist of terminals that respond; an 8×16 heuristic
   for the rest. Never probes on Windows.
+- **`audio_backend.rs`** — the audio sinks: the shared `SinkFeeder`
+  (serial filtering, start gate, volume, latency EMA, rate limiter,
+  audio-clock updates) plus a PulseAudio backend loaded at runtime with
+  `dlopen` (no link-time dependency; the default on Termux).
+- **`source.rs`** — input classification (local file, direct URL, site
+  page via yt-dlp, native Twitch) and `open()` with network options.
+- **`hls.rs`** / **`twitch.rs`** — HLS variant picking and demuxer
+  tuning; a native Twitch resolver (GQL token + usher) that skips
+  yt-dlp for channels and VODs.
+- **`hlsdvr.rs`** — local DVR for live HLS: downloads fragments in
+  parallel as they are published — Twitch's low-latency prefetch
+  fragments included, *streamed* to the demuxer while they arrive — and
+  serves a growing playlist over loopback, which gives seeking within
+  the received window, stutter-free playback, ad detection, live
+  quality switching and a real latency readout (`--stats`). A catch-up
+  jumps forward again after a stall so latency doesn't pile up
+  (measured on Twitch: ~2-3 s behind the broadcaster).
+- **`chat.rs`** — Twitch chat over anonymous IRC (`--chat`).
+- **`rotation.rs`** — honours the display matrix / `rotate` tag of phone
+  videos.
+- **`info.rs`** — the `--info` report.
 
 ## Repository layout
 
@@ -467,18 +526,27 @@ rtv/
 ├── todo.md                  # work notes and task plan
 ├── src/
 │   ├── main.rs              # CLI, FFmpeg init, log silencing
+│   ├── config.rs            # ~/.config/rtv/config.toml defaults
 │   ├── playback.rs          # shared playback core (pipeline+clocks+scheduler)
 │   ├── player.rs            # terminal frontend: main loop and sync
 │   ├── gui.rs               # windowed frontend (winit+wgpu+egui)
 │   ├── decoder.rs           # video thread
 │   ├── hwdec.rs             # hardware decode (isolated unsafe FFmpeg)
-│   ├── audio.rs             # audio thread + cpal sink
+│   ├── audio.rs             # audio thread + backend selection
+│   ├── audio_backend.rs     # shared sink feeder + PulseAudio (dlopen)
 │   ├── clock.rs             # ffplay-style clocks
 │   ├── renderer.rs          # render backends + HUD
 │   ├── subs.rs              # SRT/ASS softsubs (external and embedded)
 │   ├── tracks.rs            # track inventory + --aid/--alang/--sid/--slang selection
 │   ├── terminfo.rs          # cell-size detection
-│   └── input.rs             # keyboard/resize events
+│   ├── input.rs             # keyboard/resize events
+│   ├── source.rs            # input classification + network open()
+│   ├── hls.rs               # HLS variant picking + demuxer options
+│   ├── hlsdvr.rs            # local DVR proxy for live HLS
+│   ├── twitch.rs            # native Twitch resolver
+│   ├── chat.rs              # Twitch chat (anonymous IRC)
+│   ├── rotation.rs          # display-matrix rotation
+│   └── info.rs              # --info report
 └── tests/
     ├── integration_sync.py       # A/V sync + seeks, in a real pty
     ├── integration_resize.py     # resize storm + seeks + pause
@@ -487,6 +555,7 @@ rtv/
     ├── integration_hwdec.py      # --hwdec: transparent fallback and CLI
     ├── integration_backends_subs.py # real Sixel/iTerm2 + SRT/ASS/embedded subs
     ├── integration_tracks.py     # runtime audio/subs track switching + CLI
+    ├── integration_live_hls.py   # live HLS vs a fake local origin: ad break, slow fragment, origin cut, ← seek
     └── stress_exit_hang.py       # clean exit under saturated decode (HEVC)
 ```
 
@@ -504,7 +573,14 @@ python3 tests/integration_resize.py     video.mp4 [ascii|blocks]
 python3 tests/integration_resize_ux.py  video.mp4
 python3 tests/integration_grow_quality.py video.mp4
 python3 tests/integration_hwdec.py      video.mp4
+python3 tests/integration_live_hls.py   target/release/rtv [--no-audio]
+python3 tests/run_all.py                # everything, with generated fixtures
 ```
+
+`integration_live_hls.py` needs no internet: a local HTTP server
+publishes a sliding live playlist at real-time pace with an ad break
+(discontinuity + SCTE-35), a fragment served slower than real time, an
+origin that stops updating for 4 s, and then a ← seek across the ad.
 
 Among other things they verify: |avdiff| in steady state and after every
 seek, first-frame latency after a seek, survival through storms of 60+
@@ -528,12 +604,27 @@ Done:
 - [x] Clickable/scrubbable progress bar (terminal HUD and GUI)
 - [x] Windowed GUI (`--gui`, winit + wgpu + egui) sharing the same
       playback core as the terminal
+- [x] Low-latency live HLS: streaming DVR, catch-up, go-live key,
+      quality switching, Twitch chat panel
 
 - [x] Hardware-decode stress benchmark (`tests/stress_hwdec_bench.py`):
       compares `--hwdec auto` vs `--hwdec none` (measures the real CPU
       gain when it detects a GPU, degrades to a consistency check when
       it doesn't) and faces off against `mpv --vo=tct` when mpv is on
       the PATH
+- [x] Braille backend, per-scene Sixel palette, protocol detection by
+      terminal query
+- [x] Key help (`?`) and config file (`~/.config/rtv/config.toml`)
+- [x] Offline live-HLS test against a fake origin (ads, slow fragments,
+      origin cuts, seeks across an ad)
+
+Next:
+
+- [ ] Live catch-up by speeding up (1.05×) instead of jumping — needs
+      audio time-stretch (same work as a playback-speed control)
+- [ ] GUI: scaling/YUV→RGB on the GPU
+- [ ] Migrate to `ffmpeg-the-third` 6 + FFmpeg 8.1 (compatibility already
+      checked: one API change in subtitle rects)
 
 ## License
 

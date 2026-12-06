@@ -1,0 +1,61 @@
+MEJORAS POSIBLES PARA RTV (2026-12-06)
+======================================
+
+DIRECTOS
+--------
+1. [HECHO] Descarga de fragmentos en streaming (LL-HLS / prefetch de Twitch): servir cada
+   fragmento al demuxer mientras se recibe, en vez de bajarlo entero (2 s). Es lo
+   unico que puede igualar la latencia de la web (~1-2 s menos).
+2. [PENDIENTE: necesita time-stretch, va con la 12] Catch-up acelerando (1.05x con audio sin cambio de tono) en vez de saltar.
+3. [HECHO] Descargas paralelas en el DVR: un fragmento lento no debe retrasar el siguiente
+   ni el refresco de la playlist.
+4. [HECHO] Cambio de calidad en caliente (tecla) y bajada automatica si el colchon cae.
+5. [HECHO] Chat de Twitch (IRC anonimo) en un panel lateral u overlay.
+6. [HECHO] Tecla "ir al directo" (como el boton LIVE de la web).
+
+RENDIMIENTO
+-----------
+7. [HECHO] Backend blocks con diff real entre frames (solo celdas cambiadas).
+8. [MEDIDO Y DESCARTADO: sin ganancia; solo se quito el relleno a cero] Pool de buffers por frame (build_rgb_frame, rotate_frame, rescale_frame_nearest).
+9. [HECHO] Callback de audio sin liberar memoria ni escribir logs (devolver Vecs a otro hilo).
+10. [PARCIAL: audio y video reutilizan el contexto del probe (1 apertura cada uno en vez de 2)] Abrir la URL una sola vez al arrancar (hoy ~6 aperturas/probes).
+11. [PENDIENTE] GUI: escalado/conversion de color en GPU (shaders wgpu).
+
+REPRODUCCION
+------------
+12. Velocidad de reproduccion ([ / ], 0.5x-2x) con time-stretch del audio.
+13. Paso frame a frame en pausa (. / ,).
+14. Bucle A-B y reanudar donde lo dejaste.
+15. Listas de reproduccion (varios ficheros, carpeta, playlist de YouTube).
+16. Captura del frame actual a PNG.
+17. Subtitulos de imagen (PGS/DVD) y autodeteccion de subtitulos externos.
+18. Ajuste de desfase de audio/subtitulos en caliente (+-50 ms).
+
+TERMINAL
+--------
+19. [HECHO salvo kitty animado] Sixel con paleta adaptativa por escena (median cut, solo se
+    rehace en cambios de escena; 82 vs 177 KB/frame en testsrc2, menos CPU;
+    RTV_SIXEL_PALETTE=fixed = cubo fijo); deteccion de protocolos por consulta (kitty a=q +
+    DA1) cuando las variables de entorno no identifican el terminal. Kitty con animacion
+    nativa: DESCARTADO (rtv ya alterna ids A/B y cada frame son datos nuevos: el protocolo de
+    animacion no ahorra transferencia).
+20. [HECHO] Modo braille (2x4 puntos por celda, 2 colores por celda, con diff entre frames).
+21. [HECHO] Pantalla de ayuda (? / F1, terminal y GUI) y fichero de configuracion
+    (~/.config/rtv/config.toml; RTV_CONFIG=ruta|none).
+
+CALIDAD DEL PROYECTO
+--------------------
+22. [HECHO] tests/integration_live_hls.py (+ variante --no-audio, en run_all.py): origen HLS
+    falso local con anuncio (discontinuidad + SCTE-35), fragmento lento, corte del origen y
+    seek <- que cruza el anuncio. Destapo 2 bugs reales ya arreglados: (a) el audio se hacia
+    seek en cada discontinuidad y aterrizaba en otro sitio (congelado de 7.5 s al volver del
+    anuncio); (b) un seek con un anuncio en la ventana DVR aterrizaba el audio DENTRO del
+    anuncio (hls::LandingFilter).
+23. [ANALIZADO, sin migrar] Migrar a FFmpeg 8.x (ffmpeg-the-third 6.0). Probado en una copia:
+    compila con un unico cambio (subtitle::Rect -> RectRef::kind()/text()/ass()), 61/61 tests
+    unitarios y 15/15 de integracion OK contra FFmpeg 8.1.4, y el directo de Twitch por https
+    funciona (TLS con verificacion de certificado activada por defecto en 8.0).
+24. [HECHO] ci/ y scripts/ traducidos al ingles; clippy a 0 avisos (default, gui, pulse/Termux,
+    tests).
+
+Prioridad sugerida: 1, 7 y 12+2.

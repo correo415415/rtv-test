@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Test de CI (Termux): reproduce un vídeo CON AUDIO por el backend pulse
-y verifica que el reloj de audio ancla y avanza.
+"""CI test (Termux): plays a video WITH AUDIO through the pulse backend
+and checks that the audio clock anchors and advances.
 
-Uso: termux_audio_check.py <ruta-a-rtv> <video-con-audio> [args-extra-de-rtv...]
+Usage: termux_audio_check.py <path-to-rtv> <video-with-audio> [extra-rtv-args...]
 
-Cómo verifica el audio REAL (no solo "no crashea"):
-  * RTV_AUDIO_DEBUG=/tmp/rtv_audio_dbg.log — lo escribe SinkFeeder.fill()
-    (el corazón compartido de los backends) UNA línea por callback/write
-    con el PTS efectivo que se está oyendo. Si el backend pulse no
-    conectó, no arrancó el writer, o el ring no fluye, el fichero queda
-    vacío o congelado.
-  * Se exige: >= 20 escrituras, PTS máximo >= 1.0 s y monotonía razonable
-    (>= 95 % de deltas no-negativos: el limitador de tasa puede capar,
-    nunca retroceder).
-  * Además se exige exit 0 y que el proceso termine solo (fin del vídeo).
+How it checks REAL audio (not just "doesn't crash"):
+  * RTV_AUDIO_DEBUG=/tmp/rtv_audio_dbg.log — written by SinkFeeder.fill()
+    (the heart shared by the backends), ONE line per callback/write with
+    the effective PTS being heard. If the pulse backend didn't connect,
+    the writer didn't start, or the ring doesn't flow, the file stays
+    empty or frozen.
+  * Required: >= 20 writes, max PTS >= 1.0 s and reasonable monotonicity
+    (>= 95 % non-negative deltas: the rate limiter may clamp, never go
+    backwards).
+  * Also required: exit 0 and the process finishing on its own (end of
+    the video).
 """
 import collections
 import fcntl
@@ -28,7 +29,7 @@ import time
 
 TIMEOUT_SECS = 90
 ROWS, COLS = 40, 120
-# En Termux no existe /tmp: usar $TMPDIR (prefix propio) si está.
+# Termux has no /tmp: use $TMPDIR (its own prefix) when set.
 DBG = os.path.join(os.environ.get("TMPDIR") or "/tmp", "rtv_audio_dbg.log")
 
 
@@ -38,10 +39,10 @@ def main() -> int:
         os.unlink(DBG)
 
     pid, fd = pty.fork()
-    if pid == 0:  # hijo
+    if pid == 0:  # child
         os.environ.setdefault("TERM", "xterm-256color")
         os.environ["RTV_AUDIO_DEBUG"] = DBG
-        # SIN --no-audio: el objetivo es el pipeline de audio completo.
+        # NO --no-audio: the point is the whole audio pipeline.
         extra = sys.argv[3:]
         os.execvp(rtv, [rtv, "--verbose", "--backend", "ascii", *extra, video])
 
@@ -73,7 +74,7 @@ def main() -> int:
     else:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
-        sys.stderr.write("FAIL: timeout — rtv no terminó solo\n")
+        sys.stderr.write("FAIL: timeout — rtv didn't finish on its own\n")
         _dump(tail)
         return 1
 
@@ -83,9 +84,9 @@ def main() -> int:
         _dump(tail)
         return 1
 
-    # ---- Análisis del log del feeder ----
+    # ---- Feeder log analysis ----
     if not os.path.exists(DBG):
-        sys.stderr.write("FAIL: RTV_AUDIO_DEBUG no se creó — el sink de audio no arrancó\n")
+        sys.stderr.write("FAIL: RTV_AUDIO_DEBUG wasn't created — the audio sink didn't start\n")
         _dump(tail)
         return 1
     pts = []
@@ -100,26 +101,26 @@ def main() -> int:
                         pass
     n = len(pts)
     if n < 20:
-        sys.stderr.write(f"FAIL: solo {n} callbacks de audio (>=20 requeridos)\n")
+        sys.stderr.write(f"FAIL: only {n} audio callbacks (>=20 required)\n")
         _dump(tail)
         return 1
     peak = max(pts)
     if peak < 1.0:
-        sys.stderr.write(f"FAIL: el reloj de audio solo llegó a {peak:.3f}s (>=1.0 requerido)\n")
+        sys.stderr.write(f"FAIL: the audio clock only reached {peak:.3f}s (>=1.0 required)\n")
         return 1
     nonneg = sum(1 for a, b in zip(pts, pts[1:]) if b >= a - 1e-9)
     ratio = nonneg / max(1, n - 1)
     if ratio < 0.95:
-        sys.stderr.write(f"FAIL: monotonía del reloj {ratio:.2%} (>=95% requerido)\n")
+        sys.stderr.write(f"FAIL: clock monotonicity {ratio:.2%} (>=95% required)\n")
         return 1
 
-    print(f"OK: {n} callbacks, PTS max {peak:.3f}s, monotonía {ratio:.2%}")
+    print(f"OK: {n} callbacks, max PTS {peak:.3f}s, monotonicity {ratio:.2%}")
     return 0
 
 
 def _dump(tail: collections.deque) -> None:
     data = b"".join(tail)[-6000:]
-    sys.stderr.write("--- cola de salida de rtv ---\n")
+    sys.stderr.write("--- tail of rtv output ---\n")
     sys.stderr.flush()
     sys.stderr.buffer.write(data + b"\n")
     sys.stderr.flush()

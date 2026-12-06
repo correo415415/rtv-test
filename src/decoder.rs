@@ -411,7 +411,7 @@ pub fn spawn<P: AsRef<Path>>(
         .name("rtv-decoder".into())
         .spawn(move || {
             let _ = decode_loop(
-                path,
+                ictx,
                 video_stream_index,
                 decoder,
                 active_hw,
@@ -559,7 +559,9 @@ fn reopen_software(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_loop(
-    path: std::path::PathBuf,
+    // The context `spawn` already opened and probed (reused: no
+    // second connect + probe for URLs).
+    mut ictx: ffmpeg::format::context::Input,
     video_idx: usize,
     mut decoder: ffmpeg::decoder::Video,
     mut hw: Option<ActiveHw>,
@@ -572,7 +574,6 @@ fn decode_loop(
     serial_atomic: Arc<AtomicI32>,
     transform: crate::rotation::Transform,
 ) -> Result<()> {
-    let mut ictx = crate::source::open(&path)?;
     let time_base = ictx
         .stream(video_idx)
         .ok_or_else(|| anyhow!("stream disappeared"))?
@@ -583,6 +584,23 @@ fn decode_loop(
     // timestamps — starting at e.g. 62 s). Subtracted on emit and
     // added to seek targets: the player lives in 0..duration.
     let start_offset = crate::source::start_offset(&ictx);
+    // LIVE HLS: the hls demuxer lands on the first keyframe >= target
+    // whatever the requested direction (see hls::LIVE_SEEK_BACKOFF_US).
+    // On Twitch (2 s GOPs) a "backward" seek or a refine therefore
+    // landed up to 2 s AHEAD of the target: ← only moved back ~3 s,
+    // and every post-resize refine started ahead of the master clock
+    // (the video froze, one frame every 500 ms, until the clock
+    // caught up). Backward and refine seeks back off instead.
+    let live_hls = crate::hls::is_live_hls(&ictx);
+    let mut last_src_dims = (0u32, 0u32);
+    // Live: a pending seek (or stop) aborts a read blocked at the edge
+    // (see hls::InterruptGuard).
+    let _interrupt = live_hls.then(|| {
+        let (rx, stop) = (seek_rx.clone(), stop.clone());
+        crate::hls::InterruptGuard::install(&mut ictx, move || {
+            !rx.is_empty() || stop.load(Ordering::Relaxed)
+        })
+    });
 
     // Optional decoder-thread debug log (RTV_DEC_DEBUG=/path).
     let mut dbg: Option<std::io::BufWriter<std::fs::File>> =
@@ -625,6 +643,9 @@ fn decode_loop(
     // no jump back to the keyframe). sws is skipped for dropped
     // frames — only the decode is paid for.
     let mut drop_until: Option<f64> = None;
+    // Live hls: skip packets from another timeline after a seek (see
+    // hls::LandingFilter).
+    let mut landing: Option<crate::hls::LandingFilter> = None;
     let mut first_decoded_logged = true;
     let mut first_emitted_logged = true;
 
@@ -675,11 +696,15 @@ fn decode_loop(
             let seek_res = if req.forward && !req.refine {
                 ictx.seek(ts_target, ts_target..)
                     .or_else(|_| ictx.seek(ts_target, ..=ts_target))
+            } else if live_hls {
+                // Keyframe <= target on live HLS (see `live_hls`).
+                crate::hls::seek_live_backoff(&mut ictx, ts_target)
             } else {
                 ictx.seek(ts_target, ..=ts_target)
             };
             dbglog!("SEEK target={:.3} serial={} refine={} fwd={} res={:?}", req.target_secs, req.serial, req.refine, req.forward, seek_res.as_ref().err());
             decoder.flush();
+            landing = live_hls.then(|| crate::hls::LandingFilter::new(req.target_secs));
             // Refine: drop up to the exact point (1 ms tolerance for
             // PTS rounding). Normal BACKWARD seek: emit from the
             // keyframe (instant mpv-style jump). FORWARD seek: also
@@ -731,6 +756,19 @@ fn decode_loop(
             Some(Ok((s, p))) => {
                 if s.index() != video_idx {
                     continue;
+                }
+                if let Some(f) = landing.as_mut() {
+                    let pts = p.pts().map(|t| t as f64 * tb_num / tb_den - start_offset);
+                    match f.check(pts, p.is_key(), true) {
+                        crate::hls::LandingVerdict::Drop => continue,
+                        crate::hls::LandingVerdict::Pass => {}
+                        crate::hls::LandingVerdict::Done => {
+                            if f.dropped() > 0 {
+                                dbglog!("LANDING skipped {} pkts (other timeline) → pts={:?}", f.dropped(), pts);
+                            }
+                            landing = None;
+                        }
+                    }
                 }
                 p
             }
@@ -792,6 +830,11 @@ fn decode_loop(
             if !first_decoded_logged {
                 first_decoded_logged = true;
                 dbglog!("FIRST_DECODED pts={:.3} serial={}", pts_secs, current_serial);
+            }
+            // Source size changes mid-stream (live quality switch).
+            if (frame.width(), frame.height()) != last_src_dims {
+                last_src_dims = (frame.width(), frame.height());
+                dbglog!("SRC_DIMS {}x{} pts={:.3}", last_src_dims.0, last_src_dims.1, pts_secs);
             }
 
             // Refine in progress: drop the GOP's frames that precede
@@ -897,17 +940,21 @@ fn build_rgb_frame(rgb: &VideoFrame, pts: f64, serial: i32) -> RgbFrame {
     let w = rgb.width() as usize;
     let h = rgb.height() as usize;
     let expected = w * h * 3;
-    let mut buf = vec![0u8; expected];
+    // Filled row by row with extend_from_slice: no zero-fill first.
+    // (A buffer pool was tried and measured: no change in page faults
+    // or CPU on glibc, which already recycles these large blocks.)
+    let mut buf = Vec::with_capacity(expected);
     let src = rgb.data(0);
     for y in 0..h {
         let s = y * stride;
-        let d = y * w * 3;
         let end_s = s + w * 3;
-        if end_s > src.len() || d + w * 3 > buf.len() {
+        if end_s > src.len() {
             break;
         }
-        buf[d..d + w * 3].copy_from_slice(&src[s..end_s]);
+        buf.extend_from_slice(&src[s..end_s]);
     }
+    // Truncated source (shouldn't happen): keep the old zero-fill.
+    buf.resize(expected, 0);
     RgbFrame {
         width: rgb.width(),
         height: rgb.height(),
@@ -1026,6 +1073,7 @@ fn drain(
 ///   * `resize()` changes the frame dims,
 ///   * `eof` flips on past the duration (and a seek flips it off),
 ///   * `stop()` stops the thread.
+///
 /// Pacing comes from the bounded(8) channel: when full, the thread
 /// sleeps in send_with_stop. Audio remains the master clock: the
 /// player shows whichever synthetic frame's PTS is due — pause,

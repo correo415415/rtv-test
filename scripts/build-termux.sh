@@ -1,22 +1,22 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# build-termux.sh — compila rtv NATIVAMENTE dentro de Termux (Android).
+# build-termux.sh — builds rtv NATIVELY inside Termux (Android).
 #
-# Uso (desde la raíz del repo, en una sesión de Termux):
+# Usage (from the repo root, in a Termux session):
 #   bash scripts/build-termux.sh
 #
-# Qué hace:
-#   1. Instala las dependencias de build con pkg (rust, clang, etc.).
-#   2. Compila FFmpeg 7.1.5 desde fuente (config mínima LGPL, solo decode)
-#      en $HOME/rtv-ffmpeg — el ffmpeg de los repos de Termux es 8.x y
-#      ffmpeg-the-third 5.0 NO compila contra 8.x (mismos motivos que
-#      BUILD-WINDOWS.md). El resultado se cachea: re-ejecutar el script
-#      no lo recompila.
-#   3. Compila rtv con `--no-default-features --features pulse`:
-#      cpal/AAudio no funciona en un proceso de consola Termux; el audio
-#      sale por PulseAudio (pkg install pulseaudio, ver README).
+# What it does:
+#   1. Installs the build dependencies with pkg (rust, clang, etc.).
+#   2. Builds FFmpeg 7.1.5 from source (minimal LGPL config, decode only)
+#      into $HOME/rtv-ffmpeg — Termux's own ffmpeg is newer and
+#      ffmpeg-the-third 5.0 does NOT build against 8.x (same reasons as
+#      BUILD-WINDOWS.md). The result is cached: re-running the script
+#      doesn't rebuild it.
+#   3. Builds rtv with `--no-default-features --features pulse`:
+#      cpal/AAudio doesn't work from a Termux console process; audio
+#      goes through PulseAudio (pkg install pulseaudio, see README).
 #
-# Resultado: target/release/rtv (enlazado contra $HOME/rtv-ffmpeg/lib)
-# y un wrapper `rtv` en $PREFIX/bin con el LD_LIBRARY_PATH ya puesto.
+# Result: target/release/rtv (linked against $HOME/rtv-ffmpeg/lib) and
+# an `rtv` wrapper in $PREFIX/bin with LD_LIBRARY_PATH already set.
 set -euo pipefail
 
 FF_VERSION="${FF_VERSION:-7.1.5}"
@@ -26,12 +26,13 @@ NPROC="$(nproc 2>/dev/null || echo 2)"
 say() { printf '\033[1;36m== %s\033[0m\n' "$*"; }
 
 if [ -z "${TERMUX_VERSION:-}" ] && ! echo "${PREFIX:-}" | grep -q com.termux; then
-    echo "AVISO: esto no parece Termux (PREFIX=${PREFIX:-?}). Continuando..." >&2
+    echo "WARNING: this doesn't look like Termux (PREFIX=${PREFIX:-?}). Continuing..." >&2
 fi
 
-# En Termux no existe /bin/sh: los shebangs #!/bin/sh se reescriben con el
-# shim termux-exec, que el login shell carga vía LD_PRELOAD. Si entramos
-# sin login (docker exec del CI, ssh directo...), lo cargamos a mano.
+# Termux has no /bin/sh: #!/bin/sh shebangs are rewritten by the
+# termux-exec shim, which the login shell loads through LD_PRELOAD. When
+# we come in without a login (CI's docker exec, plain ssh...), load it
+# by hand.
 if [ -z "${LD_PRELOAD:-}" ] && [ -n "${PREFIX:-}" ]; then
     for _so in "$PREFIX/lib/libtermux-exec-ld-preload.so" \
                "$PREFIX/lib/libtermux-exec.so"; do
@@ -40,20 +41,20 @@ if [ -z "${LD_PRELOAD:-}" ] && [ -n "${PREFIX:-}" ]; then
 fi
 
 # ---------------------------------------------------------------- deps --
-say "Instalando dependencias de build (pkg)"
-# binutils: ar/ranlib para las crates *-sys. libdav1d = decode AV1 decente.
-# libgnutls: TLS para el protocolo https de libavformat (reproducción
-# por red / yt-dlp). LGPLv2.1+, misma licencia que el resto del build.
-# termux-pkg.sh ROTA de mirror hasta dar con uno consistente: los
-# mirrors de Termux se desincronizan a menudo (índices con "unexpected
-# size" o dependencias imposibles tipo "ncurses (= X) but Y is to be
-# installed") y la única cura fiable es probar otro mirror.
+say "Installing build dependencies (pkg)"
+# binutils: ar/ranlib for the *-sys crates. libdav1d = decent AV1 decode.
+# libgnutls: TLS for libavformat's https protocol (network playback /
+# yt-dlp). LGPLv2.1+, same license as the rest of the build.
+# termux-pkg.sh ROTATES mirrors until it finds a consistent one: Termux
+# mirrors fall out of sync often (indexes with "unexpected size" or
+# impossible dependencies like "ncurses (= X) but Y is to be installed")
+# and the only reliable cure is trying another mirror.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 sh "$SCRIPT_DIR/termux-pkg.sh" rust clang make pkg-config binutils curl tar xz-utils libdav1d libgnutls
 
-# nasm solo hace falta para el asm x86 (termux-docker x86_64 del CI; en un
-# móvil aarch64 el asm NEON se ensambla con clang, sin nasm). Si no se
-# puede instalar, se desactiva el asm x86 (build de test, no de release).
+# nasm is only needed for the x86 asm (CI's x86_64 termux-docker; on an
+# aarch64 phone the NEON asm is assembled by clang, no nasm). If it
+# can't be installed, x86 asm is disabled (test build, not a release).
 ARCH="$(uname -m)"
 X86ASM_FLAG=""
 if [ "$ARCH" = "x86_64" ] || [ "$ARCH" = "i686" ]; then
@@ -64,22 +65,22 @@ fi
 
 # -------------------------------------------------------------- FFmpeg --
 if [ -f "$FF_PREFIX/.rtv-ffmpeg-$FF_VERSION" ]; then
-    say "FFmpeg $FF_VERSION ya compilado en $FF_PREFIX (cacheado)"
+    say "FFmpeg $FF_VERSION already built in $FF_PREFIX (cached)"
 else
-    say "Compilando FFmpeg $FF_VERSION desde fuente (tarda un rato)"
+    say "Building FFmpeg $FF_VERSION from source (takes a while)"
     SRC_DIR="$(mktemp -d)"
-    # Espejo de GitHub primario (ffmpeg.org resetea conexiones a veces).
+    # GitHub mirror first (ffmpeg.org resets connections sometimes).
     curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$SRC_DIR/ff.tar" \
         "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n${FF_VERSION}.tar.gz" ||
     curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$SRC_DIR/ff.tar" \
         "https://ffmpeg.org/releases/ffmpeg-${FF_VERSION}.tar.xz"
     tar -xf "$SRC_DIR/ff.tar" -C "$SRC_DIR" --strip-components=1
     cd "$SRC_DIR"
-    # Config mínima para rtv: solo DECODE (sin avfilter/avdevice ni
-    # encoders/muxers). Igual que el build Linux del CI pero sin VAAPI
-    # (no hay /dev/dri accesible en Android sin root).
-    # `sh ./configure`: el shebang del tarball es #!/bin/sh, que no existe
-    # en Termux (cinturón extra por si el LD_PRELOAD de arriba no aplica).
+    # Minimal config for rtv: DECODE only (no avfilter/avdevice, no
+    # encoders/muxers). Same as CI's Linux build minus VAAPI (no
+    # accessible /dev/dri on Android without root).
+    # `sh ./configure`: the tarball's shebang is #!/bin/sh, which doesn't
+    # exist on Termux (extra belt in case the LD_PRELOAD above didn't apply).
     sh ./configure --prefix="$FF_PREFIX" \
         --enable-shared --disable-static \
         --disable-programs --disable-doc \
@@ -88,7 +89,7 @@ else
         --disable-xlib --disable-libxcb \
         --disable-vulkan \
         --enable-libdav1d --enable-gnutls $X86ASM_FLAG
-    # https compilado o nada: sin TLS no hay reproducción por red.
+    # https built in or bust: without TLS there's no network playback.
     grep -q "CONFIG_HTTPS_PROTOCOL 1" config_components.h
     make -j"$NPROC"
     make install
@@ -99,14 +100,14 @@ else
 fi
 
 # ------------------------------------------------------------------ rtv --
-say "Compilando rtv (backend de audio: pulse)"
+say "Building rtv (audio backend: pulse)"
 export FFMPEG_DIR="$FF_PREFIX"
-# bindgen necesita libclang; en Termux vive en $PREFIX/lib.
+# bindgen needs libclang; on Termux it lives in $PREFIX/lib.
 export LIBCLANG_PATH="${LIBCLANG_PATH:-$PREFIX/lib}"
 cargo build --release --locked --no-default-features --features pulse
 
-# Wrapper de conveniencia: rtv en el PATH con LD_LIBRARY_PATH puesto.
-say "Instalando wrapper en \$PREFIX/bin/rtv"
+# Convenience wrapper: rtv on the PATH with LD_LIBRARY_PATH set.
+say "Installing wrapper in \$PREFIX/bin/rtv"
 BIN="$(pwd)/target/release/rtv"
 cat > "$PREFIX/bin/rtv" << WRAP
 #!/data/data/com.termux/files/usr/bin/bash
@@ -115,8 +116,8 @@ exec "$BIN" "\$@"
 WRAP
 chmod +x "$PREFIX/bin/rtv"
 
-say "Listo. Prueba:  rtv --version"
-echo "Para AUDIO instala y arranca PulseAudio:"
+say "Done. Try:  rtv --version"
+echo "For AUDIO install and start PulseAudio:"
 echo "  pkg install pulseaudio"
 echo "  pulseaudio --start --exit-idle-time=-1"
-echo "y reproduce normalmente:  rtv video.mp4"
+echo "and play as usual:  rtv video.mp4"

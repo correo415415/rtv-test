@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""Smoke test de CI: reproduce un vídeo COMPLETO en un pty real y exige exit 0.
+"""CI smoke test: plays a WHOLE video in a real pty and requires exit 0.
 
-Uso: smoke_pty.py <ruta-a-rtv> <ruta-a-video> [args-extra-de-rtv...]
+Usage: smoke_pty.py <path-to-rtv> <path-to-video> [extra-rtv-args...]
 
-Los args extra se insertan tal cual (p.ej. --audio-backend none).
+Extra args are passed through as-is (e.g. --audio-backend none).
 
-Sustituye a `script -qec` (el `script` de util-linux 2.37 de ubuntu-22.04
-maneja mal el stdin no-TTY de los runners y el hijo moría con SIGABRT).
-Aquí el pty nace con winsize definido (120x40), la salida se drena en
-continuo (un pty con el buffer lleno bloquea al hijo — lección aprendida en
-tests/integration_resize.py) y, si el proceso no sale limpio, se vuelca la
-cola de la salida para poder diagnosticar el fallo desde el log de Actions.
+Replaces `script -qec` (util-linux 2.37's `script` on ubuntu-22.04
+mishandles the runners' non-TTY stdin and the child died with SIGABRT).
+Here the pty is born with a defined winsize (120x40), the output is
+drained continuously (a pty with a full buffer blocks the child — lesson
+learned in tests/integration_resize.py) and, if the process doesn't exit
+cleanly, the tail of its output is dumped so the failure can be
+diagnosed from the Actions log.
 """
 import collections
 import fcntl
@@ -29,7 +30,7 @@ ROWS, COLS = 40, 120
 
 def dump_tail(tail: collections.deque) -> None:
     data = b"".join(tail)[-8000:]
-    sys.stderr.write("--- cola de salida de rtv (diagnóstico) ---\n")
+    sys.stderr.write("--- tail of rtv output (diagnostics) ---\n")
     sys.stderr.flush()
     sys.stderr.buffer.write(data + b"\n")
     sys.stderr.flush()
@@ -38,9 +39,9 @@ def dump_tail(tail: collections.deque) -> None:
 def main() -> int:
     rtv, video = sys.argv[1], sys.argv[2]
     pid, fd = pty.fork()
-    if pid == 0:  # hijo
+    if pid == 0:  # child
         os.environ.setdefault("TERM", "xterm-256color")
-        # --verbose: NO silenciar stderr -> un panic de Rust queda en el log.
+        # --verbose: do NOT silence stderr -> a Rust panic ends up in the log.
         extra = sys.argv[3:]
         os.execvp(rtv, [rtv, "--verbose", "--no-audio", "--backend", "ascii", *extra, video])
 
@@ -72,16 +73,16 @@ def main() -> int:
     if status is None:
         os.kill(pid, signal.SIGKILL)
         os.waitpid(pid, 0)
-        print(f"FALLO: rtv no terminó en {TIMEOUT_SECS}s", file=sys.stderr)
+        print(f"FAIL: rtv didn't finish within {TIMEOUT_SECS}s", file=sys.stderr)
         dump_tail(tail)
         return 1
 
-    code = os.waitstatus_to_exitcode(status)  # negativo = señal
+    code = os.waitstatus_to_exitcode(status)  # negative = signal
     if code != 0:
-        print(f"FALLO: rtv salió con {code} (negativo = señal)", file=sys.stderr)
+        print(f"FAIL: rtv exited with {code} (negative = signal)", file=sys.stderr)
         dump_tail(tail)
         return 1
-    print("smoke OK: reproducción completa hasta EOF, exit 0")
+    print("smoke OK: played through to EOF, exit 0")
     return 0
 
 

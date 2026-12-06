@@ -1,0 +1,213 @@
+# rtv — notas de arquitectura para trabajar en el repo
+
+Reproductor de vídeo **para terminal** en Rust (≈ 11.9 k líneas en `src/`), con GUI opcional.
+Decodifica con FFmpeg (`ffmpeg-the-third` 5.0), sincroniza al estilo **ffplay** (reloj maestro de
+audio) y pinta con 6 backends de terminal: kitty, iTerm2, sixel, half-blocks, braille, ascii.
+Licencia MIT/Apache-2.0. Código y comentarios en **inglés** (los comentarios son largos y explican
+el *porqué* de cada bug histórico: léelos antes de "simplificar" algo). `todo.md` es el diario de
+trabajo (tareas 1-7, Termux, red, GUI, CI) con diagnósticos y medidas.
+
+## Compilar y probar
+
+```bash
+cargo build --release                      # binario oficial (lto=fat, panic=abort, strip)
+cargo build --profile sandbox              # iteración rápida (sin LTO fat)
+cargo build --release --features gui       # + ventana eframe/wgpu/egui (`rtv --gui`)
+cargo build --no-default-features --features pulse   # Termux/Android (sin cpal)
+cargo test --locked                        # 67 tests unitarios (clock, source, hls, hlsdvr, subs, tracks, twitch, rotation, info, chat, renderer, config, terminfo)
+python3 tests/run_all.py [target/release/rtv] [-k patrón] [--quick]   # integración en pty real (necesita ffmpeg en PATH, pyte)
+cargo clippy --release --all-targets [--features gui | --no-default-features --features pulse]   # 0 avisos: mantenerlo
+```
+
+- Features: `default = ["cpal-audio", "pulse"]`, `gui` opcional. Sin `gui` el binario es idéntico.
+- FFmpeg: la doc/CI fijan **7.1.x** (el crate 5.0 no compila con 8.x; ver BUILD-WINDOWS.md y la nota
+  final de `todo.md` sobre migrar a `ffmpeg-the-third` 6.0 + FFmpeg 8.1). Migración **probada en una
+  copia** (2026-12-06): con el crate 6.0 solo cambia `subs.rs` (`subtitle::Rect::Text/Ass` →
+  `rect.kind()` + `rect.text()/ass()`); contra FFmpeg 8.1.4 pasan 61/61 unitarios, 15/15 de
+  integración y el directo de Twitch por https. Ojo al enlazar contra un FFmpeg no del sistema: hace
+  falta `RUSTFLAGS="-L native=$FF/lib"` (otras crates meten `/usr/lib` antes) además de `FFMPEG_DIR`. **En esta máquina (Ubuntu,
+  FFmpeg 6.1 del sistema, libavcodec 60) `cargo check`/`cargo test` funcionan** (verificado 2026-12-05).
+- `Cargo.lock` está versionado y CI usa `--locked`. Ojo: pin quirúrgico de `windows 0.62.2` para
+  `gpu-allocator` (sin él no compila la GUI en Windows).
+- CI: `.github/workflows/build.yml` (manual o tag `v*`): linux x86_64/arm64, windows, macos x2,
+  termux x2 (contenedor termux-docker), cada uno con FFmpeg 7.1.5 mínimo LGPL compilado/cacheado,
+  smoke tests en pty, red, dual input, rotación, GUI (Xvfb/Win32/Cocoa), empaquetado relocatable
+  (RPATH `$ORIGIN`, `@executable_path`, DLLs junto al exe) + yt-dlp incluido. Job `release` publica.
+
+## Mapa de módulos (`src/`)
+
+| Módulo | Papel |
+|---|---|
+| `main.rs` | CLI (clap), hook de panic que restaura la terminal, resolución de la entrada (yt-dlp/Twitch/HLS/DVR) **antes** de silenciar stderr, silenciado de libav + `stderr_gate` (dup2 restaurable para mostrar errores al final), `--info`, elige `player::run` o `gui::run`. |
+| `playback.rs` | **Núcleo compartido** terminal/GUI: `Pipeline::open` (relojes + audio + decoder + gate), `AudioGate`, `seek_window`, `plan_frame` (aritmética ffplay: Show/Late/Wait), `probe_tracks`, `fmt_time`, `wall_now_f64`. |
+| `player.rs` | Frontend terminal: `TerminalGuard` (raw, alt-screen, ratón, DECAWM off), bucle principal (input → hold → frame → sync → render → subs → HUD), layout, HUD con caché, resize, refine de calidad, pistas, página de ayuda (`?`/F1: `renderer.suppressed` + `HELP_VISIBLE` callan vídeo/HUD/subs; al cerrar se reutiliza el camino de resize). Define `Config` y `SubMode`. |
+| `config.rs` | `~/.config/rtv/config.toml` (`$XDG_CONFIG_HOME`, `%APPDATA%`, `RTV_CONFIG=ruta\|none`): subconjunto TOML plano sin crate; cada clave se convierte en `--opción` insertada ANTES de los args reales (clap se queda con el último → la CLI manda). Errores = warnings, nunca impiden reproducir. |
+| `gui.rs` | Frontend ventana (feature `gui`): `PlayerCore::step()` replica la disciplina de `player.rs` sin terminal; `RtvApp` (eframe) sube el RGB como textura y dibuja OSD egui. Teclas extra: PgUp/PgDn ±60 s, f, m, rueda=volumen, doble clic. Chat en `egui::Panel::right` (el vídeo/OSD usan el `screen` que queda). |
+| `clock.rs` | `FfClock` (pts + instante, serial, `anchored`, `staleness`, `retarget`, `force_anchor`), `MasterClock` (audio si hay, si no vídeo), `compute_target_delay` (ffplay + corrección suave propia), `vp_duration`. |
+| `decoder.rs` | Hilo `rtv-decoder`: demux + decode + `sws_scale` a RGB24 + rotación. `DecoderHandle` (canal acotado por presupuesto ~48 MB, 4..64 frames; seeks por canal unbounded; resize atómico `AtomicU64`; `stop()` con join acotado 500 ms). Fallback HW→SW a mitad de stream. Generador de visualización sintética para ficheros **solo audio**. |
+| `hwdec.rs` | Único sitio con FFI hwaccel: `HwPref`, orden por plataforma (CUDA primero si hay NVIDIA), `try_enable`, `get_format_cb` (estático `EXPECTED_HW_FMT` → un solo decoder por proceso), `transfer_to_ram` (NV12), diagnósticos volcados al salir con `--verbose`. |
+| `audio.rs` | Hilo `rtv-audio-decoder`: demux + decode + `swr` a f32 estéreo al rate del dispositivo, recorte sample-accurate tras seek, cambio de pista en caliente (`AudioMsg::Switch`). Selección de backend (cpal / pulse; Termux → pulse primero). |
+| `audio_backend.rs` | `SinkFeeder::fill()` (común a ambos sinks): descarta chunks de serial viejo, gate de arranque, volumen, EMA de latencia (suelo = 1 periodo, techo 0.5 s), limitador ×1.02, **un** `set_pts` por callback. Backend PulseAudio por `dlopen(libpulse-simple)` con hilo escritor. |
+| `renderer.rs` | Backends + HUD. Todo frame va en un batch `?2026h…?2026l`; clear `2J` solo si cambia el layout. Kitty: ids A/B doble buffer, shm `t=s` en local (Linux `/dev/shm`, macOS `shm_open`; exige `KITTY_WINDOW_ID`), si no zlib `o=z` + base64 en trozos de 4096. iTerm2: BMP en memoria. Sixel: `AdaptivePalette` (histograma 4:4:4 sobre submuestreo; si la distancia L1 al de la paleta vigente ≥ 0.5 → median cut ≤255 colores; LUT 5:5:5 perezosa) + Bayer 4×4 suave + RLE; `RTV_SIXEL_PALETTE=fixed` = cubo 6×7×6. Blocks y **braille** comparten `paint_cells` (`Cell{fg,bg,glyph}`): **diff por celda entre frames** (`blocks_prev`; tramos cambiados, huecos ≤3 celdas se rellenan, SGR seguido en todo el frame; `RTV_BLOCKS_FULL=1` = repintado completo; tests con mini-emulador). Braille: 2×4 px/celda, puntos = píxeles con luma > media de la celda, fg/bg = medias de cada grupo, celda plana → espacio. Medido blocks: 4.6 → 0.74 MB/s. ASCII: rampa de luminancia. `truncate_to_width` por ancho unicode real. |
+| `terminfo.rs` | Tamaño de celda: CSI `16t`/`14t` con timeout 20 ms (150 ms en Windows) solo para terminales en allowlist; si no 8×16. `query_graphics()` (Unix, en raw mode): consulta kitty `a=q` + DA1 (atributo 4 = sixel) solo si el entorno dio half-blocks y no hay `--backend`; termina al llegar DA1 (tope 200 ms); `RTV_NO_TERM_QUERY=1`. `O_NONBLOCK` por plataforma (0x4 en macOS/BSD). `adaptive_target_pixels`. |
+| `input.rs` | crossterm: `poll_command()` (coalesce de resize y de clic/arrastre), `wait_event()` = espera interrumpible (clave para resize instantáneo). |
+| `source.rs` | Clasifica la entrada: local / URL directa / sitio (yt-dlp: `$RTV_YTDLP` → PATH → junto al exe) / Twitch nativo. `open()` añade opciones de red y limpia `AVFMTCTX_UNSEEKABLE` en HLS. `start_offset()` (rebase de `start_time` solo en VOD). |
+| `hls.rs` | `pick_variant` (master → mejor ≤1080p), opciones del demuxer hls (live_start_index -3, http_persistent, http_multiple, probes de 2 s), `http_get(_bytes)` vía avio (sin crates HTTP), `seek_live_backoff`, `LandingFilter` (ver Directos). |
+| `hlsdvr.rs` | DVR local para HLS **en directo**: hilo `hlsdvr-dl` (playlist cada 0.7 s) que lanza hasta 6 hilos `hlsdvr-fetch` en paralelo + servidor HTTP mínimo en `127.0.0.1:puerto` con playlist EVENT creciente (`/live.m3u8`, `/seg/N`, `/init`). Cada fragmento es un `SegBuf` que se llena **en streaming** (incluye `#EXT-X-TWITCH-PREFETCH`): se lista en cuanto empieza a descargarse y el GET se sirve sin Content-Length según llegan bytes. Puntos de salto (`live_jump_point`), variantes (`switch_variant`, ABR por velocidad de descarga, `RTV_ABR=0`). Tope `RTV_DVR_MB` (512). Anuncios Twitch/SCTE-35 → HUD "📢AD". Estado en globales (`stats()`, `ad_playing()`, `EDGE`, `STARTS`). |
+| `chat.rs` | `--chat` (solo `twitch.tv/<canal>`): hilo `rtv-chat` con IRC anónimo (`justinfanNNNN`, 6667, tags), reconexión con back-off, anillo de 200 mensajes + `generation()`. `sanitize` quita C0/DEL/C1/bidi (texto no confiable → terminal). `panel_lines`/`wrap_msg` para el panel del terminal (`player::draw_chat_panel`, a la derecha de `cols`; `term_cols` = ancho real, `video_cols()`), tecla `c`. |
+| `twitch.rs` | Atajo nativo Twitch (GQL PlaybackAccessToken + usher) para canales y VODs (~0.3 s vs ~2.5 s de yt-dlp); si falla cae a yt-dlp. Parser JSON mínimo. |
+| `subs.rs` | Softsubs: parsers SRT/ASS propios para ficheros y un hilo `rtv-subs` por pista embebida (demux con `AVDISCARD_ALL` en el resto). `SubTrack::query(t)` = búsqueda binaria. |
+| `tracks.rs` | Inventario de pistas de audio y subtítulos de texto; `select()` para `--aid/--alang/--sid/--slang` (índice 1-based o prefijo de idioma). |
+| `rotation.rs` | Display Matrix / tag `rotate` → `Transform`; se escala a dims traspuestas y se rota el RGB ya escalado. |
+| `info.rs` | `--info`: informe del fichero (sin ANSI si stdout no es tty). |
+
+`scripts/` (build-termux.sh, captura de GIFs de demo, sondas cpal/swr), `ci/` (smoke pty, audio Termux,
+empaquetado de libs Termux — comentarios aún en español), `tests/` (integración Python en pty + `run_all.py`).
+
+## Flujo de datos e hilos
+
+```
+main ─► source::resolve ─► hls::pick_variant ─► hlsdvr::start_if_live ─► player::run / gui::run
+                                                                          │
+  Pipeline::open ─┬─ audio::spawn ── hilo rtv-audio-decoder ─(AudioChunk, bounded 64)─► SinkFeeder
+                  │                                           (cpal callback | rtv-pulse-writer)
+                  │                                                  └─ audclk.set_pts(pts oído)
+                  └─ decoder::spawn ── hilo rtv-decoder ─(RgbFrame, bounded por 48 MB)─► bucle main
+                                                                    └─ vidclk.set_pts(pts mostrado)
+  subs: hilo rtv-subs por pista embebida   ·   hlsdvr: hlsdvr-dl + hlsdvr-srv (+ 1 hilo por conexión)
+```
+
+Cada consumidor abre **su propio** `AVFormatContext` (probe de pistas, audio, vídeo, subs). Los
+hilos de audio y vídeo reutilizan el contexto que su `spawn` ya abrió para el probe (antes eran ×2).
+
+## Invariantes de sincronía (no romper)
+
+1. **Seriales**: `master.set(t)` sube el serial de audclk y vidclk; el decoder tiene su propio serial
+   (`seek_dir` lo sube). Lo que llegue con serial viejo se descarta (frames en el bucle, chunks en
+   `fill()`, `set_pts` en el reloj). Los relojes nacen en serial 0 **sin anclar**: no llamar
+   `master.set(0.0)` al arrancar.
+2. **Orden de seek** (`player.rs` ~L585): `master.set(target)` → `dec.seek_dir(target, target > now)`
+   → `pending_audio_landing = true`. El audio **no** salta todavía: al llegar el primer frame
+   post-seek se hace `master.retarget(frame.pts)` + `audio.seek(frame.pts)` (aterrizaje en keyframe,
+   estilo mpv). Hacia delante se aterriza en keyframe ≥ target (`ts..`) con `drop_until`; hacia atrás
+   en keyframe ≤ target (`..=ts`). Unidades de `Input::seek`: **AV_TIME_BASE (µs)** y rango inclusivo.
+3. **Hold**: con audio y reloj maestro sin anclar se muestra un frame y se espera
+   (`held_frame_serial`); válvula de 1.5 s → `force_anchor()`. Al salir del hold re-anclar vidclk y
+   `frame_timer`.
+4. **Gate de audio**: el sink emite silencio sin consumir hasta que se muestra el primer frame
+   (válvula 10 s). Así imagen y sonido arrancan juntos con entradas de red.
+5. **Staleness** del audclk = 0.25 s: si el dispositivo deja de consumir, el reloj se congela y el
+   vídeo espera.
+6. `plan_frame` revierte `frame_timer` en `Late` (un drop no consume slot) y el llamador lo revierte
+   en `Wait` si pospone el frame. Umbrales ffplay en `clock.rs` — no tocarlos sin medir.
+7. **Live** (`duration` no finita o ≤0): HUD relativo a `live_start_pts`, seek limitado a la ventana
+   DVR, salto de PTS >10 s sin seek = discontinuidad (anuncio) → re-anclaje del vídeo (ver Directos:
+   con audio NO se hace seek del audio).
+8. **Resize**: `dec.resize()` es un store atómico (no vacía la cola); el bucle reescala con nearest
+   los frames con dims viejas; si el área **crece**, debounce 300 ms → `refine_at()` (re-decodifica
+   desde ya con `skip_frame=NONREF` mientras hace catch-up; esos frames tardíos se muestran en vez de
+   descartarse).
+9. Cualquier cambio de sincronía va en `playback.rs` si aplica a ambos frontends (antes estaba
+   duplicado y había que tocar dos sitios). El bucle de `player.rs` y `gui.rs::step()` siguen siendo
+   paralelos: si cambias uno, revisa el otro.
+
+## Variables de entorno
+
+`RTV_SYNC_LOG=ruta` (una línea por frame: wall master pts avdiff drops dec_w dec_h; lo usan los tests) ·
+`RTV_DEC_DEBUG`, `RTV_AUDIO_DEC_DEBUG`, `RTV_AUDIO_DEBUG` (logs por hilo) · `RTV_KITTY_NO_SHM=1` ·
+`RTV_NO_DVR=1` · `RTV_DVR_MB=N` · `RTV_LIVE_CATCHUP=0` (desactiva el salto automático hacia el
+directo) · `RTV_LIVE_CUSHION=s` (colchón tras el borde para catch-up/→/ir al directo, def. 2.0) ·
+`RTV_ABR=0` (sin bajada automática de calidad) · `RTV_BLOCKS_FULL=1` · `RTV_LIVE_START_SEGS=N` (fragmentos tras el borde al arrancar
+un directo, def. 1) · `RTV_DVR_DEBUG=1` (traza del DVR; ver stderr solo con `--verbose`) ·
+`RTV_YTDLP=ruta` · `RTV_SIXEL_PALETTE=fixed` · `RTV_NO_TERM_QUERY=1` · `RTV_CONFIG=ruta|none` ·
+tests: `RTV_BIN`, `RTV_GUI_DISPLAY`, `RTV_MPV_MAX_RATIO`, `RTV_KEEP_TMP=1` (integration_live_hls).
+Con `RTV_SYNC_LOG` en directo se escribe además `# LAT wall= pts= lat= ahead=` ~1/s (latencia real por PDT).
+
+Teclas de directo: `l`/End = ir al directo, `v`/`V` = bajar/subir calidad, `c` = chat (con `--chat`).
+`?`/F1 = ayuda (terminal y GUI).
+
+## Directos HLS (aprendido midiendo con Twitch, 2026-12-06)
+
+- **Seek del demuxer hls de libav**: ignora la dirección; abre el fragmento del target y descarta
+  paquetes hasta el primer keyframe con **DTS ≥ target** → aterriza hasta 1 GOP *después*. Por eso
+  `hls::seek_live_backoff` pide `target − 2.5 s` (con reintentos más finos si da error antes del primer
+  fragmento) en seeks hacia atrás/refine (vídeo) y en todos los del hilo de audio (luego recorta).
+  Límite conocido: el **primer GOP** de la ventana DVR es inalcanzable (rechaza ts < DTS del primer
+  paquete y se salta ese keyframe).
+- **Latencia**: `hlsdvr::latency_at(pts)` = ahora − PDT del frame (offset PDT↔PTS del primer PES de
+  vídeo de cada fragmento TS). Se ve en `--stats` como `lat`; `buf` = segundos descargados por
+  delante. Arrancar 3 fragmentos atrás daba ~8.7 s; en el último oficial ~3.8 s; con el DVR en
+  streaming (prefetch servido según llega) ~3.1 s, y tras el catch-up ~1.6-2.8 s estable.
+- **Prefetch de Twitch**: los `#EXT-X-TWITCH-PREFETCH` se emiten al ritmo de codificación (cabeceras a
+  ~1.5 s, luego ~2 s de cuerpo chunked). Todas las variantes comparten MEDIA-SEQUENCE y PDT. Un
+  fragmento debe listarse en cuanto está en vuelo: listarlo al tener bytes daba micro-parones de
+  0.13 s en cada frontera cerca del borde.
+- **Catch-up** (`playback::LiveCatchup`, ambos frontends): cada parón sumaba latencia para siempre
+  (3.5 → 5-6 s). Si "sigue el directo" y `ahead − cushion ≥ 1 s` durante 4 s seguidos (cooldown
+  10 s), salta a `hlsdvr::live_jump_point(now, cushion)` si gana ≥ 0.5 s. Los puntos de salto son
+  inicios de fragmento (empiezan en keyframe) − 0.2 s cuyo primer byte llegó hace ≥ 0.8 s. Deja de
+  seguir con ← o pausa; vuelve al llegar al borde. Colchón 2.0 s: con 0.5-1.0 la latencia bajaba a
+  ~0.6 s pero con parones de ~1 s. Medido: parón de 4 s → lat 8.1 s → ~1.6-3.3 s.
+- **Borde de `seek_window` en directo** = máx(último decodificado, `live_jump_point(hi, cushion)`). → que avanza
+  < 0.5 s se ignora (`live_seek_is_noop`): un seek adelante cae en el keyframe SIGUIENTE, aún
+  inexistente (eran ~1.9 s congelado por pulsación).
+- **Interrupt callback** (`hls::InterruptGuard`, hilos de vídeo y audio en directo): con un seek
+  pendiente aborta el `av_read_frame` bloqueado en el borde (hasta 1 fragmento). El hilo de audio
+  va ~1.4 s por delante (64 chunks), así que con latencia baja casi siempre está bloqueado ahí.
+- La playlist local sirve `TARGETDURATION:1` (el demuxer duerme target/2 entre recargas vacías; con
+  el 6 de Twitch eran parones de hasta 3 s en el borde) y se abre con `live_start_index=0`
+  (todos los consumidores arrancan en el mismo fragmento).
+- Discontinuidades en directo (2026-12-06, medido con `tests/integration_live_hls.py`): **con audio no
+  se toca el audio**: cruza la misma discontinuidad en su propio stream y el sink reinicia el limitador
+  ×1.02 cuando un chunk salta >0.5 s del esperado (`expected_next_pts`); mientras tanto |diff| > 10 s
+  (NOSYNC) y el vídeo va a su ritmo natural. Antes se hacía `master.set` + `audio.seek(frame.pts)` y el
+  audio aterrizaba en otro sitio (congelado de 7.5 s al volver de un anuncio). Sin audio: `master.set()`.
+- **Seeks con una discontinuidad en la ventana DVR**: el demuxer hls elige fragmento sumando EXTINF desde
+  el primer PTS y descarta por DTS **real** (vídeo con BACKWARD: desde el inicio del fragmento; audio:
+  desde el ts pedido) → con un anuncio de por medio, el PTS del anuncio (5000 vs 30) pasa cualquier
+  "≥ target" y se aterriza DENTRO del anuncio. `hls::LandingFilter` (vídeo y audio, solo live): tras un
+  seek a T se tiran los paquetes con PTS fuera de [T−10, T+10] hasta que llega uno dentro (keyframe en
+  vídeo); válvula de 3000 paquetes.
+
+## Gotchas conocidos
+
+- `c_char` es `u8` en ARM: usar siempre el alias, nunca `[0i8; N]`.
+- `SwsCtx::run` dimensiona el frame de salida una sola vez → recrear el frame **junto** con el contexto
+  (`Scaler`). `SwrCtx::run` igual → `resample_frame` crea un frame nuevo con capacidad holgada.
+- Un `AVCodecContext` que falló `avcodec_open2` con hwaccel no se reutiliza: el camino SW usa uno nuevo.
+  AV1: el decoder por defecto (libdav1d) no expone hwaccel → se prueba el nativo `av1`.
+- `release` usa `panic=abort`: el hook de `main.rs` restaura la terminal y escribe en `/dev/tty`.
+- Los `eprintln!` durante la reproducción van a `/dev/null` salvo `--verbose`.
+- Windows: nunca sondear CSI 16t fuera de Windows Terminal; `GetStdHandle` declarado con la misma
+  firma en `main.rs` y `terminfo.rs`.
+
+## Observaciones de la revisión (2026-12-05)
+
+Resuelto el 2026-12-06: refine en directo (usaba `duration` → `refine_at(0)`; ahora `seek_window` +
+back-off), kitty shm 0600 con `create_new`, `hlsdvr` con `Arc<[u8]>` y Content-Type según init,
+README con todos los módulos, comentario en español de `player.rs`.
+
+Resuelto también el 2026-12-06 (ver `mejoras.txt`): DVR en streaming y paralelo, catch-up, ir al
+directo, cambio de calidad + ABR, chat de Twitch, diff de blocks, callback de audio sin `free` ni E/S
+(los `Vec` vuelven por `audio_backend::recycle_channel`, el log va a un hilo `rtv-audio-log`), una
+apertura menos por hilo. Un pool de buffers para los frames RGB se midió (fallos de página y CPU
+iguales: glibc ya recicla esos bloques) y se descartó; solo se quitó el relleno a cero de
+`build_rgb_frame`.
+
+Pendiente:
+- Catch-up acelerando (1.05x) en vez de saltar: necesita time-stretch del audio y velocidad en los
+  relojes (lo mismo que la velocidad de reproducción, mejora 12).
+- GUI: escalado/conversión YUV→RGB en GPU (shader wgpu propio); hoy sws escala al tamaño de ventana
+  y egui convierte RGB→RGBA en CPU al subir la textura.
+- Migrar a `ffmpeg-the-third` 6.0 + FFmpeg 8.1 (ver Compilar: probado en copia, falta decidir y
+  actualizar CI/BUILD-WINDOWS/build-termux).
+
+Resuelto (2026-12-06): "← en directo con audio tarda 2-3 s" — medido en Twitch con audio: ←/→ aterrizan
+en 30-130 ms, sin parones > 0.4 s, avdiff de pocos ms. Integración: el fixture h264 de `run_all.py` usa
+`-g 60` (el GOP por defecto de 8.3 s daba falsos fallos en integration_sync / mouse_seek). Terminal y
+calidad de `mejoras.txt` (19-22, 24) hechos.
+
+Mejoras de diseño posibles:
+- `ci/` y `scripts/` ya en inglés (la sección "Español" de las notas de release en build.yml es
+  intencionada).
+- `tests/integration_start_offset.py` daba un falso "no sale con q" (carrera EIO/poll); arreglado.

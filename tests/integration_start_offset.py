@@ -128,13 +128,17 @@ def main():
         check("alive after backward seek", p.poll() is None)
 
         os.write(m, b"q")
-        for _ in range(40):
-            if p.poll() is not None:
-                break
-            drain(0.25)
-        if p.poll() is None:
+        # wait(), not a drain() loop: once rtv restores the terminal it
+        # closes the tty → read() gives EIO and drain() returns at once,
+        # so 40 drains used to be over in microseconds while rtv was
+        # still joining its threads (a false "didn't exit").
+        drain(0.5)
+        try:
+            p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
             p.send_signal(signal.SIGTERM)
             time.sleep(1)
+            p.poll()
         check("salida limpia con q", p.returncode == 0, f"exit={p.returncode}")
     finally:
         if p.poll() is None:

@@ -235,10 +235,136 @@ pub fn seek_window(
 ) -> (f64, f64) {
     if is_live {
         let lo = live_start_pts.unwrap_or(0.0);
-        let hi = if max_live_pts.is_finite() { max_live_pts.max(lo) } else { lo };
+        let mut hi = if max_live_pts.is_finite() { max_live_pts.max(lo) } else { lo };
+        // With the local DVR the real edge is what has been DOWNLOADED,
+        // not the last decoded frame (that one trails it by the whole
+        // buffer: ~2-4 s on Twitch). Clamping → to the decoded max
+        // meant repeated → never got closer to the broadcast and,
+        // since a forward seek lands on the keyframe >= target, often
+        // asked for a keyframe that wasn't downloaded yet (freeze until
+        // the next fragment arrived). The upper bound is the newest
+        // fragment start that keeps the live cushion in hand (see
+        // hlsdvr::live_jump_point) — the same point the catch-up uses:
+        // with 0.5 s, → to the edge froze ~0.5 s on every landing.
+        if hi > lo {
+            if let Some(safe) = crate::hlsdvr::live_jump_point(hi, live_cushion()) {
+                hi = hi.max(safe);
+            }
+        }
         (lo, hi)
     } else {
         (0.0, (duration - 0.5).max(0.0))
+    }
+}
+
+/// Live: a FORWARD seek that moves less than 0.5 s (→ pressed while
+/// already at the edge: the window clamps the target to just past
+/// `now`) is dropped. Executing it was worse than useless: a forward
+/// seek lands on the NEXT keyframe, one fragment ahead, which isn't
+/// there yet — measured ~1.9 s frozen per press before the demuxer
+/// gave up and fell back to the previous keyframe.
+///
+/// Same for a target the window clamped to within 0.5 s of `now` in
+/// either direction: a "forward" jump clamped just BELOW `now` turned
+/// into a backward seek, landing on the previous keyframe (2 s back).
+pub fn live_seek_is_noop(is_live: bool, now: f64, target: f64) -> bool {
+    is_live && now.is_finite() && (target - now).abs() < 0.5
+}
+
+// ---------------------------------------------------------------
+// LiveCatchup — keep live latency from piling up
+// ---------------------------------------------------------------
+
+/// Automatic "catch up with the broadcast" for live HLS (local DVR).
+///
+/// Every stall (network hiccup, a slow fragment, the post-seek hold)
+/// pushes playback further behind the edge and nothing ever won that
+/// time back: measured against #EXT-X-PROGRAM-DATE-TIME, a session
+/// started at ~3.5 s and drifted to 5-6 s (the web player keeps
+/// ~2-3 s). When the player is following live and has had at least
+/// `cushion + 1 s` downloaded ahead CONTINUOUSLY for 4 s, it jumps forward to the newest
+/// fragment start that still leaves `cushion` seconds downloaded
+/// after it (hlsdvr::live_jump_point; the landing is exact: each
+/// fragment opens with a keyframe) — instead of slowly speeding up,
+/// which would need resampling the audio.
+///
+/// "Following live" stops when the user seeks backward or pauses
+/// (they chose to watch behind) and resumes when they seek to the
+/// edge. `RTV_LIVE_CATCHUP=0` disables it; `RTV_LIVE_CUSHION=s` sets
+/// the cushion.
+pub struct LiveCatchup {
+    enabled: bool,
+    following: bool,
+    cushion: f64,
+    above_since: Option<Instant>,
+    last_jump: Option<Instant>,
+}
+
+/// Default seconds left downloaded after the landing point. Fragments
+/// stream in at encoding pace, so this is real headroom against a
+/// slow network: measured on Twitch (2 s fragments) — see CLAUDE.md.
+const LIVE_CUSHION_S: f64 = 2.0;
+
+/// The live cushion in effect (`RTV_LIVE_CUSHION=s` overrides).
+pub fn live_cushion() -> f64 {
+    static C: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("RTV_LIVE_CUSHION")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .unwrap_or(LIVE_CUSHION_S)
+    })
+}
+
+impl LiveCatchup {
+    pub fn new(is_live: bool) -> Self {
+        let enabled = is_live && std::env::var("RTV_LIVE_CATCHUP").map(|v| v != "0").unwrap_or(true);
+        let cushion = live_cushion();
+        Self { enabled, following: true, cushion, above_since: None, last_jump: None }
+    }
+
+    /// A seek (user or catch-up) from `now` to `target`, with `max_t`
+    /// the window's upper bound at that moment.
+    pub fn on_seek(&mut self, now: f64, target: f64, max_t: f64) {
+        if target < now - 0.1 {
+            self.following = false;
+        } else if target >= max_t - 0.5 {
+            self.following = true;
+        }
+        self.above_since = None;
+    }
+
+    pub fn on_pause(&mut self) {
+        self.following = false;
+        self.above_since = None;
+    }
+
+    /// Call once per loop iteration. `ready` = playing normally (not
+    /// paused, master anchored, no seek landing pending). Returns the
+    /// target to seek to when a catch-up jump is due.
+    pub fn poll(&mut self, now: f64, ready: bool) -> Option<f64> {
+        if !self.enabled || !self.following || !ready || crate::hlsdvr::ad_playing() {
+            self.above_since = None;
+            return None;
+        }
+        // Sustained condition on the (smooth) downloaded-ahead figure;
+        // the landing points come every fragment, so once due, jump at
+        // the first one that gains at least 0.5 s.
+        let ahead = crate::hlsdvr::edge_ahead_of(now)?;
+        if ahead - self.cushion < 1.0 {
+            self.above_since = None;
+            return None;
+        }
+        let since = *self.above_since.get_or_insert_with(Instant::now);
+        let cooled = self.last_jump.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(true);
+        if since.elapsed() < Duration::from_secs(4) || !cooled {
+            return None;
+        }
+        let target = crate::hlsdvr::live_jump_point(now, self.cushion).filter(|t| t - now >= 0.5)?;
+        self.above_since = None;
+        self.last_jump = Some(Instant::now());
+        Some(target)
     }
 }
 

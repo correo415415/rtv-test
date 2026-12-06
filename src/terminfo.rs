@@ -348,6 +348,90 @@ fn query_and_parse(
     None
 }
 
+/// Graphics support reported by the terminal itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraphicsCaps {
+    pub kitty: bool,
+    pub sixel: bool,
+}
+
+/// Asks the terminal which image protocols it speaks, for terminals
+/// the environment variables didn't identify (over ssh, inside a
+/// container, a new terminal...). Sends a kitty graphics query (a=q
+/// with a 1×1 direct image: answered `OK` only by terminals that
+/// implement the protocol, ignored by the rest) followed by DA1, which
+/// every terminal answers — so the wait ends as soon as DA1 arrives
+/// and only a terminal that answers nothing costs the full timeout.
+/// DA1 attribute 4 = sixel. Must run in raw mode. `RTV_NO_TERM_QUERY=1`
+/// skips it.
+#[cfg(unix)]
+pub fn query_graphics() -> GraphicsCaps {
+    if std::env::var_os("RTV_NO_TERM_QUERY").is_some() {
+        return GraphicsCaps::default();
+    }
+    let mut out = std::io::stdout();
+    if out
+        .write_all(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+        .and_then(|_| out.flush())
+        .is_err()
+    {
+        return GraphicsCaps::default();
+    }
+    set_stdin_nonblock(true);
+    let _guard = NonblockGuard;
+    let deadline = Instant::now() + Duration::from_millis(200);
+    let mut buf = Vec::with_capacity(64);
+    let mut handle = std::io::stdin().lock();
+    while Instant::now() < deadline && buf.len() < 512 {
+        let mut chunk = [0u8; 64];
+        match handle.read(&mut chunk) {
+            Ok(n) if n > 0 => {
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(caps) = parse_graphics_reply(&buf) {
+                    return caps;
+                }
+            }
+            Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => break,
+        }
+    }
+    // No (complete) DA1: still honour a kitty OK that did arrive.
+    GraphicsCaps {
+        kitty: contains(&buf, b"\x1b_Gi=31;OK"),
+        sixel: false,
+    }
+}
+
+#[cfg(not(unix))]
+pub fn query_graphics() -> GraphicsCaps {
+    // Windows: the env detection (WT_SESSION) is reliable, and the
+    // console input path makes a blind query costly. Not queried.
+    GraphicsCaps::default()
+}
+
+/// `Some` once the DA1 reply (`ESC [ ? attrs c`) is complete.
+fn parse_graphics_reply(buf: &[u8]) -> Option<GraphicsCaps> {
+    let start = find(buf, b"\x1b[?")?;
+    let rest = &buf[start + 3..];
+    let end = rest.iter().position(|&b| b == b'c')?;
+    let attrs = std::str::from_utf8(&rest[..end]).ok()?;
+    Some(GraphicsCaps {
+        kitty: contains(&buf[..start], b"\x1b_Gi=31;OK"),
+        sixel: attrs.split(';').any(|a| a == "4"),
+    })
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    find(hay, needle).is_some()
+}
+
 fn parse_response(buf: &[u8], terminator: u8, expected_prefix: u32) -> Option<(u32, u32)> {
     if buf.len() < 6 {
         return None;
@@ -383,7 +467,21 @@ fn set_stdin_nonblock(enable: bool) {
     }
     const F_GETFL: i32 = 3;
     const F_SETFL: i32 = 4;
-    const O_NONBLOCK: i32 = 0o4000;
+    // Linux/Android value; the BSDs and macOS use 0x4 (0o4000 there is
+    // O_EXCL, which F_SETFL ignores — the probe read would block until
+    // a key arrives if the terminal never answered).
+    const O_NONBLOCK: i32 = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )) {
+        0x4
+    } else {
+        0o4000
+    };
     unsafe {
         let fd = std::io::stdin().as_raw_fd();
         let cur = fcntl(fd, F_GETFL, 0);
@@ -416,6 +514,7 @@ pub fn adaptive_target_pixels(
 
     let (px_per_col, px_per_row) = match backend {
         Backend::HalfBlocks => (1u32, 2u32),
+        Backend::Braille => (2, 4),
         Backend::Ascii => (1, 1),
         Backend::Kitty | Backend::Iterm2 | Backend::Sixel => (cell.w.max(1), cell.h.max(1)),
     };
@@ -423,4 +522,28 @@ pub fn adaptive_target_pixels(
     let w = (cols as u32 * px_per_col) as f32 * scale;
     let h = (usable_rows as u32 * px_per_row) as f32 * scale;
     ((w as u32).max(2), (h as u32).max(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn graphics_reply_parsing() {
+        // kitty: graphics OK, then DA1 without sixel.
+        let k = b"\x1b_Gi=31;OK\x1b\\\x1b[?62;22c";
+        assert_eq!(parse_graphics_reply(k), Some(GraphicsCaps { kitty: true, sixel: false }));
+        // foot / xterm -ti vt340: DA1 with attribute 4.
+        assert_eq!(
+            parse_graphics_reply(b"\x1b[?62;4;9;22c"),
+            Some(GraphicsCaps { kitty: false, sixel: true })
+        );
+        // Plain VTE: nothing; attribute 42 isn't 4.
+        assert_eq!(parse_graphics_reply(b"\x1b[?65;1;9;42c"), Some(GraphicsCaps::default()));
+        // Incomplete reply: keep reading.
+        assert_eq!(parse_graphics_reply(b"\x1b_Gi=31;OK\x1b\\\x1b[?62;4"), None);
+        // A kitty error reply isn't support.
+        let e = b"\x1b_Gi=31;ENOTSUPPORTED\x1b\\\x1b[?62c";
+        assert_eq!(parse_graphics_reply(e), Some(GraphicsCaps::default()));
+    }
 }

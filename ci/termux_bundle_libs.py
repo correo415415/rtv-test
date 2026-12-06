@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Empaqueta el cierre TRANSITIVO de librerías de un binario en Termux.
+"""Bundles the TRANSITIVE library closure of a binary on Termux.
 
-Se ejecuta DENTRO del userland Termux (contenedor termux-docker o un
-dispositivo real). Recorre las entradas NEEDED (readelf -d) del binario y,
-recursivamente, de cada librería resuelta; copia a un directorio de salida
-todo lo que viva en los dirs de búsqueda dados (p.ej. el FFmpeg propio y
-$PREFIX/lib — cosas instaladas con pkg que en el móvil del usuario pueden
-NO estar, como libdav1d). Lo que no aparece en ningún dir de búsqueda debe
-ser una librería del sistema Android (bionic: libc/libm/libdl/liblog...),
-presente en cualquier dispositivo; si no está en esa lista blanca, error.
+Runs INSIDE the Termux userland (termux-docker container or a real
+device). Walks the NEEDED entries (readelf -d) of the binary and,
+recursively, of every resolved library; copies to an output directory
+everything that lives in the given search dirs (e.g. our own FFmpeg and
+$PREFIX/lib — things installed with pkg that may NOT be on the user's
+phone, like libdav1d). Anything not found in any search dir must be an
+Android system library (bionic: libc/libm/libdl/liblog...), present on
+every device; if it isn't on that allowlist, it's an error.
 
-Motivación: el paquete termux solo llevaba las libs de FFmpeg, pero ese
-FFmpeg enlaza libdav1d del pkg de Termux -> en un móvil sin
-`pkg install libdav1d` el linker fallaba con "library ... not found".
+Why: the termux package used to carry only the FFmpeg libs, but that
+FFmpeg links Termux's libdav1d -> on a phone without
+`pkg install libdav1d` the linker failed with "library ... not found".
 
-Uso:
-    python3 termux_bundle_libs.py <binario> <outdir> <searchdir>...
+Usage:
+    python3 termux_bundle_libs.py <binary> <outdir> <searchdir>...
 """
 import os
 import re
@@ -23,8 +23,8 @@ import shutil
 import subprocess
 import sys
 
-# Librerías del SISTEMA Android (bionic), garantizadas en todo dispositivo.
-# Cualquier NEEDED no resuelto que no case aquí es un bug de empaquetado.
+# Android SYSTEM libraries (bionic), guaranteed on every device. Any
+# unresolved NEEDED that doesn't match here is a packaging bug.
 BIONIC_OK = re.compile(
     r"^(libc|libm|libdl|liblog|libz|libstdc\+\+|ld-android|libdl_android)\.so$"
 )
@@ -62,9 +62,9 @@ def main() -> int:
                 cand = os.path.join(d, name)
                 if os.path.exists(cand):
                     src = os.path.realpath(cand)
-                    # Copiar el CONTENIDO real bajo el nombre del soname
-                    # (los symlinks .so.61 -> .so.61.x.x no sobreviven al
-                    # docker cp/tar de forma fiable).
+                    # Copy the real CONTENT under the soname (the
+                    # .so.61 -> .so.61.x.x symlinks don't survive docker
+                    # cp/tar reliably).
                     shutil.copy2(src, os.path.join(outdir, name))
                     bundled[name] = src
                     queue.append(src)
@@ -73,14 +73,14 @@ def main() -> int:
                 if BIONIC_OK.match(name):
                     system.append(name)
                 else:
-                    print(f"ERROR: '{name}' no está en los dirs de búsqueda "
-                          f"ni es una lib bionic conocida", file=sys.stderr)
+                    print(f"ERROR: '{name}' is neither in the search dirs "
+                          f"nor a known bionic lib", file=sys.stderr)
                     return 1
 
-    print(f"empaquetadas ({len(bundled)}):")
+    print(f"bundled ({len(bundled)}):")
     for n, src in sorted(bundled.items()):
         print(f"  {n:28} <- {src}")
-    print(f"del sistema Android ({len(system)}): {', '.join(sorted(system))}")
+    print(f"from the Android system ({len(system)}): {', '.join(sorted(system))}")
     return 0
 
 

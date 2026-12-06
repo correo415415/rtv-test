@@ -19,7 +19,7 @@
 //! through PulseAudio (`pkg install pulseaudio` + `pulseaudio
 //! --start`).
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -27,6 +27,37 @@ use crate::clock::FfClock;
 
 /// A block of samples with a serial + the PTS of its first sample.
 /// (Moved out of audio.rs so both backends can share it.)
+/// Spent sample buffers travel back from the sink to the audio decode
+/// thread over this lock-free channel instead of being freed inside
+/// the real-time audio callback (a `free` of a few KB there can take
+/// the allocator lock → glitch). The decode thread reuses them for the
+/// next chunks (`take_samples_buf`). One audio pipeline per process,
+/// so one global channel. If it's ever full the buffer is just dropped.
+type RecycleChannel = (Sender<Vec<f32>>, Receiver<Vec<f32>>);
+
+pub fn recycle_channel() -> &'static RecycleChannel {
+    static CH: std::sync::OnceLock<RecycleChannel> = std::sync::OnceLock::new();
+    CH.get_or_init(|| crossbeam_channel::bounded(256))
+}
+
+/// An empty sample buffer, recycled from the sink when available.
+pub fn take_samples_buf() -> Vec<f32> {
+    let mut v = recycle_channel().1.try_recv().unwrap_or_default();
+    v.clear();
+    v
+}
+
+/// One `fill()` debug record (RTV_AUDIO_DEBUG): sent to a writer
+/// thread so the callback never touches the file system.
+struct DbgRec {
+    t: f64,
+    cb: u64,
+    buf: usize,
+    pts_first: f64,
+    rep_delay: f64,
+    set: f64,
+}
+
 pub struct AudioChunk {
     pub samples: Vec<f32>,
     /// Serial it was produced under. The player bumps the serial on
@@ -73,9 +104,16 @@ pub struct SinkFeeder {
     latency_ema: f64,
     rate_lim: Option<(f64, std::time::Instant)>,
     rate_lim_serial: i32,
+    /// Media PTS right after the last sample of the previous chunk
+    /// (same serial). A new chunk starting far from it is a timeline
+    /// discontinuity WITHOUT a serial change (live HLS ad splice,
+    /// a re-landing that reused the serial): the rate limiter must
+    /// restart there, or a forward jump gets clamped to wall speed
+    /// and the clock never reaches the new timeline.
+    expected_next_pts: Option<(f64, i32)>,
 
     // --- optional debug log (RTV_AUDIO_DEBUG=/path) ---
-    dbg_log: Option<std::io::BufWriter<std::fs::File>>,
+    dbg_log: Option<Sender<DbgRec>>,
     dbg_origin: std::time::Instant,
     dbg_count: u64,
 }
@@ -91,9 +129,25 @@ impl SinkFeeder {
         out_sample_rate: u32,
         out_channels: u16,
     ) -> Self {
-        let dbg_log = std::env::var("RTV_AUDIO_DEBUG")
-            .ok()
-            .and_then(|p| std::fs::File::create(p).ok().map(std::io::BufWriter::new));
+        let dbg_log = std::env::var("RTV_AUDIO_DEBUG").ok().and_then(|p| {
+            let mut f = std::io::BufWriter::new(std::fs::File::create(p).ok()?);
+            let (tx, rx) = crossbeam_channel::bounded::<DbgRec>(1024);
+            std::thread::Builder::new()
+                .name("rtv-audio-log".into())
+                .spawn(move || {
+                    use std::io::Write as _;
+                    for r in rx {
+                        let _ = writeln!(
+                            f,
+                            "{:.4} cb#{} buf={} pts_first={:.4} rep_delay={:.4} set={:.4}",
+                            r.t, r.cb, r.buf, r.pts_first, r.rep_delay, r.set
+                        );
+                        let _ = f.flush();
+                    }
+                })
+                .ok()?;
+            Some(tx)
+        });
         SinkFeeder {
             stop,
             gate,
@@ -110,6 +164,7 @@ impl SinkFeeder {
             latency_ema: 0.0,
             rate_lim: None,
             rate_lim_serial: i32::MIN,
+            expected_next_pts: None,
             dbg_log,
             dbg_origin: std::time::Instant::now(),
             dbg_count: 0,
@@ -168,7 +223,22 @@ impl SinkFeeder {
             if self.leftover_offset >= self.leftover.len() {
                 match self.samples_rx.try_recv() {
                     Ok(chunk) => {
-                        self.leftover = chunk.samples;
+                        let n_frames = chunk.samples.len() / self.out_channels as usize;
+                        if let Some((exp, ser)) = self.expected_next_pts {
+                            if ser == chunk.serial && (chunk.first_pts - exp).abs() > 0.5 {
+                                self.rate_lim = None;
+                            }
+                        }
+                        self.expected_next_pts = Some((
+                            chunk.first_pts + n_frames as f64 / self.out_sample_rate as f64,
+                            chunk.serial,
+                        ));
+                        // Hand the spent buffer back instead of freeing
+                        // it here (see recycle_channel).
+                        let spent = std::mem::replace(&mut self.leftover, chunk.samples);
+                        if spent.capacity() > 0 {
+                            let _ = recycle_channel().0.try_send(spent);
+                        }
                         self.leftover_offset = 0;
                         self.leftover_serial = chunk.serial;
                         self.leftover_first_pts = chunk.first_pts;
@@ -241,19 +311,16 @@ impl SinkFeeder {
         }
         self.rate_lim = Some((pts_being_heard, now_i));
         self.clock.set_pts(pts_being_heard, current_serial);
-        if let Some(log) = self.dbg_log.as_mut() {
-            use std::io::Write as _;
+        if let Some(log) = self.dbg_log.as_ref() {
             self.dbg_count += 1;
-            let _ = writeln!(
-                log,
-                "{:.4} cb#{} buf={} pts_first={:.4} rep_delay={:.4} set={:.4}",
-                self.dbg_origin.elapsed().as_secs_f64(),
-                self.dbg_count,
-                out.len(),
+            let _ = log.try_send(DbgRec {
+                t: self.dbg_origin.elapsed().as_secs_f64(),
+                cb: self.dbg_count,
+                buf: out.len(),
                 pts_first,
-                reported_delay_secs,
-                pts_being_heard,
-            );
+                rep_delay: reported_delay_secs,
+                set: pts_being_heard,
+            });
         }
         true
     }
