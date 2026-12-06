@@ -764,19 +764,31 @@ jobs:
           mkdir -p ffcache
           docker cp tx:$TXH/rtv-ffmpeg ffcache/rtv-ffmpeg
 
-      - name: Fixtures + test deps (python, ffmpeg CLI, pulseaudio)
+      - name: Fixtures + test deps (python, pulseaudio; fixtures from the host)
         run: |
-          # ffmpeg from the Termux repos (8.x): as a test fixture ONLY.
-          # It does not interfere with the bundled 8.1 (different sonames
-          # and the rtv wrapper prepends its own LD_LIBRARY_PATH).
           # termux user (1000): the prefix is theirs, so the helper can
           # rewrite sources.list when rotating mirrors.
-          docker exec -u 1000 -e HOME=$TXH tx sh $TXH/rtv/scripts/termux-pkg.sh python ffmpeg pulseaudio
+          docker exec -u 1000 -e HOME=$TXH tx sh $TXH/rtv/scripts/termux-pkg.sh python pulseaudio
+          # The test videos are made on the HOST runner and copied in. The
+          # Termux repos' ffmpeg CLI is not usable in termux-docker: since
+          # 9.x it links libcamera2ndk.so (an Android system library the
+          # container does not have) and dies with "CANNOT LINK EXECUTABLE"
+          # (Dec 2026). It was a fixture tool only, never part of rtv.
+          sudo tee /etc/apt/apt.conf.d/99-rtv-timeouts > /dev/null << 'APTCONF'
+          Acquire::Retries "3";
+          Acquire::http::Timeout "20";
+          Acquire::https::Timeout "20";
+          APTCONF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
           # Video without audio (smoke) and with audio (pulse backend test).
-          docker exec -u 1000 -e HOME=$TXH tx sh -c \
-            'ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30 -t 2 -c:v mpeg4 -an $HOME/smoke.mp4'
-          docker exec -u 1000 -e HOME=$TXH tx sh -c \
-            'ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 6 -c:v mpeg4 -c:a aac -shortest $HOME/smoke_audio.mp4'
+          ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30 -t 2 -c:v mpeg4 -an /tmp/smoke.mp4
+          ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=320x180:rate=30 \
+            -f lavfi -i sine=frequency=440:sample_rate=48000 -t 6 -c:v mpeg4 -c:a aac -shortest /tmp/smoke_audio.mp4
+          chmod 644 /tmp/smoke.mp4 /tmp/smoke_audio.mp4
+          docker cp /tmp/smoke.mp4 tx:$TXH/smoke.mp4
+          docker cp /tmp/smoke_audio.mp4 tx:$TXH/smoke_audio.mp4
+          docker exec -u 0 tx chown 1000:1000 $TXH/smoke.mp4 $TXH/smoke_audio.mp4
 
       - name: Smoke test (real pty, --no-audio)
         run: |
@@ -894,9 +906,9 @@ jobs:
           docker cp "$P.tar.gz" clean:$TXH/
           # Mirror helper (same reason as in the build container).
           docker cp scripts/termux-pkg.sh clean:$TXH/termux-pkg.sh
-          # Fixture generated in the build container (installing ffmpeg here
-          # would drag in libdav1d and mask exactly what we are testing).
-          docker cp tx:$TXH/smoke.mp4 /tmp/smoke.mp4
+          # Fixture generated on the host in the fixtures step (installing
+          # ffmpeg here would drag in libdav1d and mask exactly what we are
+          # testing).
           docker cp /tmp/smoke.mp4 clean:$TXH/smoke.mp4
           docker cp ci/smoke_pty.py clean:$TXH/smoke_pty.py
           docker exec -u 0 clean chown -R 1000:1000 $TXH
