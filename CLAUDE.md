@@ -30,7 +30,9 @@ cargo clippy --release --all-targets [--features gui | --no-default-features --f
 - `Cargo.lock` está versionado y CI usa `--locked`. Ojo: pin quirúrgico de `windows 0.62.2` para
   `gpu-allocator` (sin él no compila la GUI en Windows).
 - CI: `.github/workflows/build.yml` (manual o tag `v*`): linux x86_64/arm64, windows, macos x2,
-  termux x2 (contenedor termux-docker), cada uno con FFmpeg 8.1.4 mínimo LGPL compilado/cacheado (Windows: BtbN),
+  termux x2 (contenedor termux-docker), cada uno con FFmpeg 8.1.4 mínimo LGPL compilado/cacheado (Windows: BtbN; Linux compila además
+  dav1d 1.5.1 porque el de Ubuntu 22.04 es 0.9.2 y FFmpeg 8 pide ≥ 1.0; macOS arm64 en `macos-15`;
+  los vídeos de prueba de Termux se generan en el host: el ffmpeg de Termux pide `libcamera2ndk.so`),
   smoke tests en pty, red, dual input, rotación, GUI (Xvfb/Win32/Cocoa), empaquetado relocatable
   (RPATH `$ORIGIN`, `@executable_path`, DLLs junto al exe) + yt-dlp incluido. Job `release` publica.
 
@@ -200,7 +202,7 @@ Pendiente:
 - GUI: escalado/conversión YUV→RGB en GPU (shader wgpu propio); hoy sws escala al tamaño de ventana
   y egui convierte RGB→RGBA en CPU al subir la textura.
 - Migración a `ffmpeg-the-third` 6.0 + FFmpeg 8.1.4 hecha en la rama `ffmpeg-8.1` (CI, BUILD-WINDOWS,
-  build-termux, READMEs): falta una pasada del CI completo antes de fusionar con `main`.
+  build-termux, READMEs); CI completo en verde (7/7 jobs, 2026-12-06). Falta fusionar con `main`.
 
 Resuelto (2026-12-06): "← en directo con audio tarda 2-3 s" — medido en Twitch con audio: ←/→ aterrizan
 en 30-130 ms, sin parones > 0.4 s, avdiff de pocos ms. Integración: el fixture h264 de `run_all.py` usa
