@@ -96,6 +96,11 @@ def build_plan(rtv, h264, hevc, quick):
          [py, t("integration_audio_only"), rtv], {}, None),
         ("integration_rotation", [py, t("integration_rotation"), rtv], {}, None),
         ("integration_playback", [py, t("integration_playback"), rtv], {}, None),
+        ("integration_features", [py, t("integration_features"), rtv], {}, None),
+        ("integration_color", [py, t("integration_color"), rtv], {}, None),
+        ("integration_pgs", [py, t("integration_pgs"), rtv], {}, None),
+        ("integration_stdin", [py, t("integration_stdin"), rtv], {}, None),
+        ("integration_mediakeys", [py, t("integration_mediakeys"), rtv], {}, None),
         ("integration_backends_subs",
          [py, t("integration_backends_subs"), rtv], {}, None),
         ("integration_tracks", [py, t("integration_tracks")], {}, None),
@@ -177,6 +182,9 @@ def main():
             for line in tail.splitlines()[-15:]:
                 print(f"    | {line}")
 
+    if not results:
+        print("no test matches the -k pattern (it is a substring, not a regex)")
+        return 1
     print("\n════ SUMMARY " + "═" * 47)
     width = max(len(n) for n, _, _ in results)
     for name, status, dur in results:

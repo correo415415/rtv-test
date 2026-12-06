@@ -54,7 +54,7 @@ use ffmpeg::media::Type;
 use ffmpeg::software::scaling::{context::Context as SwsCtx, flag::Flags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -72,19 +72,36 @@ fn unpack_dims(v: u64) -> (u32, u32) {
     (((v >> 32) as u32).max(2), ((v & 0xFFFF_FFFF) as u32).max(2))
 }
 
-/// Robust scaler: keeps the `SwsCtx` AND the output RGB frame as one
-/// unit. When the input dims change (mid-stream) or the output dims
-/// change (terminal resize), it rebuilds BOTH at once — the fresh
-/// (empty) output frame gets sized on the first `run()` with the new
-/// context's dims, avoiding `Error::OutputChanged`. If `SwsCtx::get`
-/// or `run` fail, it drops to `None` and retries on the next call:
-/// it never poisons the decode loop.
+/// Deinterlace mode (`--deinterlace`, `d` key): a `color::Deinterlace`
+/// as u8, read by the decoder before every frame. Process-global: one
+/// decoder at a time, and the choice carries over playlist entries.
+pub static DEINTERLACE: AtomicU8 = AtomicU8::new(0);
+
+/// GUI with wgpu: leave SDR frames in YUV (planar 4:2:0, `RgbFrame.yuv`
+/// set) for the GPU to convert. Frames that can't go that way (HDR
+/// tone mapping, RGB sources, rotation) still come as RGB24. The
+/// terminal never sets it.
+pub static YUV_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Robust scaler: keeps the `SwsCtx` AND the output frame as one
+/// unit. When the input dims/format/colorimetry change (mid-stream) or
+/// the output dims change (terminal resize), it rebuilds BOTH at once
+/// — the fresh (empty) output frame gets sized on the first `run()`
+/// with the new context's dims, avoiding `Error::OutputChanged`. If
+/// `SwsCtx::get` or `run` fail, it drops to `None` and retries on the
+/// next call: it never poisons the decode loop.
+///
+/// Colors (see color.rs): the context gets the frame's YUV matrix and
+/// range; HDR (PQ/HLG) frames go to RGB48 and are tone-mapped to SDR;
+/// interlaced frames are scaled from a single field.
 struct Scaler {
     sws: Option<SwsCtx>,
-    rgb: VideoFrame,
+    out: VideoFrame,
     in_w: u32,
     in_h: u32,
     in_fmt: Pixel,
+    ci: Option<crate::color::ColorInfo>,
+    out_fmt: Pixel,
     out_w: u32,
     out_h: u32,
 }
@@ -93,19 +110,52 @@ impl Scaler {
     fn new() -> Self {
         Self {
             sws: None,
-            rgb: VideoFrame::empty(),
+            out: VideoFrame::empty(),
             in_w: 0,
             in_h: 0,
             in_fmt: Pixel::None,
+            ci: None,
+            out_fmt: Pixel::None,
             out_w: 0,
             out_h: 0,
         }
     }
 
-    /// Scales `frame` to `dst_w`x`dst_h` RGB24. Returns `Some(&rgb)`
-    /// or `None` when the conversion wasn't possible (a fresh context
-    /// will be retried on the next call).
-    fn scale(&mut self, frame: &VideoFrame, dst_w: u32, dst_h: u32) -> Option<&VideoFrame> {
+    /// Converts `frame` to a `dst_w`x`dst_h` RgbFrame (deinterlaced and
+    /// tone-mapped as needed), or `None` when the conversion wasn't
+    /// possible (a fresh context will be retried on the next call).
+    /// `yuv_ok`: the caller can take a YUV frame (YUV_OUT and no
+    /// rotation to apply afterwards).
+    fn convert(&mut self, frame: &VideoFrame, dst_w: u32, dst_h: u32, pts: f64, serial: i32, yuv_ok: bool) -> Option<RgbFrame> {
+        let mode = crate::color::Deinterlace::from_u8(DEINTERLACE.load(Ordering::Relaxed));
+        let field = if crate::color::wants_deinterlace(mode, frame) {
+            crate::color::field_view(frame)
+        } else {
+            None
+        };
+        let src = field.as_ref().unwrap_or(frame);
+        let ci = crate::color::info(frame);
+        let rgb_src = matches!(src.format(), Pixel::RGB24 | Pixel::BGR24 | Pixel::RGBA | Pixel::BGRA | Pixel::GBRP | Pixel::PAL8);
+        if yuv_ok && ci.hdr.is_none() && !rgb_src {
+            // Scale only (no color math): 4:2:0 at even dims.
+            let out = self.scale(src, &ci, Pixel::YUV420P, dst_w.max(2) & !1, dst_h.max(2) & !1)?;
+            return Some(pack_yuv420(out, pts, serial, crate::color::YuvMeta { matrix: ci.matrix, full_range: ci.full_range }));
+        }
+        let out = self.scale(src, &ci, crate::color::out_format(&ci), dst_w, dst_h)?;
+        Some(match ci.hdr {
+            Some(h) => RgbFrame {
+                width: out.width(),
+                height: out.height(),
+                pts,
+                serial,
+                data: crate::color::tonemap_rgb48(out, h),
+                yuv: None,
+            },
+            None => build_rgb_frame(out, pts, serial),
+        })
+    }
+
+    fn scale(&mut self, frame: &VideoFrame, ci: &crate::color::ColorInfo, out_fmt: Pixel, dst_w: u32, dst_h: u32) -> Option<&VideoFrame> {
         let iw = frame.width();
         let ih = frame.height();
         let ifmt = frame.format();
@@ -119,21 +169,30 @@ impl Scaler {
             || iw != self.in_w
             || ih != self.in_h
             || ifmt != self.in_fmt
+            || self.ci.as_ref() != Some(ci)
+            || out_fmt != self.out_fmt
             || dw != self.out_w
             || dh != self.out_h;
 
         if needs_rebuild {
-            match SwsCtx::get(ifmt, iw, ih, Pixel::RGB24, dw, dh, Flags::FAST_BILINEAR) {
-                Ok(ctx) => {
+            match SwsCtx::get(ifmt, iw, ih, out_fmt, dw, dh, Flags::FAST_BILINEAR) {
+                Ok(mut ctx) => {
+                    // YUV out: plain scaling, the GPU applies the
+                    // matrix (configuring it would convert the range).
+                    if out_fmt != Pixel::YUV420P {
+                        crate::color::configure(&mut ctx, ci);
+                    }
                     self.sws = Some(ctx);
                     // CRITICAL: a FRESH output frame must go with the
                     // fresh context. Reusing the old one (already sized
                     // to the previous dims) triggers Error::OutputChanged
                     // on every later run().
-                    self.rgb = VideoFrame::empty();
+                    self.out = VideoFrame::empty();
                     self.in_w = iw;
                     self.in_h = ih;
                     self.in_fmt = ifmt;
+                    self.ci = Some(*ci);
+                    self.out_fmt = out_fmt;
                     self.out_w = dw;
                     self.out_h = dh;
                 }
@@ -144,8 +203,8 @@ impl Scaler {
             }
         }
 
-        match self.sws.as_mut()?.run(frame, &mut self.rgb) {
-            Ok(()) => Some(&self.rgb),
+        match self.sws.as_mut()?.run(frame, &mut self.out) {
+            Ok(()) => Some(&self.out),
             Err(_) => {
                 // Potentially inconsistent state → reset EVERYTHING;
                 // the next call rebuilds from scratch.
@@ -166,6 +225,25 @@ pub struct RgbFrame {
     pub pts: f64,
     pub serial: i32,
     pub data: Vec<u8>,
+    /// Some = `data` is planar YUV 4:2:0 (Y w×h, then U and V
+    /// (w/2)×(h/2)) for the GUI's GPU conversion, not RGB24.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+    pub yuv: Option<crate::color::YuvMeta>,
+}
+
+/// Planar YUV420P frame (with stride) → contiguous Y|U|V planes.
+fn pack_yuv420(f: &VideoFrame, pts: f64, serial: i32, meta: crate::color::YuvMeta) -> RgbFrame {
+    let (w, h) = (f.width() as usize, f.height() as usize);
+    let (cw, ch) = (w / 2, h / 2);
+    let mut data = Vec::with_capacity(w * h + 2 * cw * ch);
+    for (plane, pw, ph) in [(0, w, h), (1, cw, ch), (2, cw, ch)] {
+        let stride = f.stride(plane);
+        let src = f.data(plane);
+        for y in 0..ph {
+            data.extend_from_slice(&src[y * stride..y * stride + pw]);
+        }
+    }
+    RgbFrame { width: w as u32, height: h as u32, pts, serial, data, yuv: Some(meta) }
 }
 
 pub struct DecoderHandle {
@@ -189,6 +267,64 @@ pub struct DecoderHandle {
     pub serial: Arc<AtomicI32>,
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
+    /// Container chapters, sorted, on the player's (0-based) timeline.
+    pub chapters: Vec<Chapter>,
+}
+
+/// A chapter: start (player seconds) and title (may be empty).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    pub start: f64,
+    pub title: String,
+}
+
+/// Chapters of the container, rebased like the PTS (start_offset).
+fn read_chapters(ictx: &ffmpeg::format::context::Input) -> Vec<Chapter> {
+    let off = crate::source::start_offset(ictx);
+    let mut v: Vec<Chapter> = ictx
+        .chapters()
+        .map(|ch| {
+            let tb = ch.time_base();
+            let start = ch.start() as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator().max(1));
+            Chapter {
+                start: (start - off).max(0.0),
+                title: ch.metadata().get("title").unwrap_or("").to_string(),
+            }
+        })
+        .collect();
+    v.sort_by(|a, b| a.start.total_cmp(&b.start));
+    v
+}
+
+/// Chapter navigation (PgUp/PgDn): target of moving `dir` chapters
+/// from `now`. Backward within the first 2 s of a chapter goes to the
+/// previous one (like mpv), otherwise to the current one's start.
+/// Returns (index, start) or None past either end.
+pub fn chapter_step(chapters: &[Chapter], now: f64, dir: i32) -> Option<(usize, f64)> {
+    if chapters.is_empty() {
+        return None;
+    }
+    // Current = last chapter starting at or before now (+ a little,
+    // so landing exactly on a start counts as being in it).
+    let cur = chapters.iter().rposition(|c| c.start <= now + 0.25);
+    let idx = if dir > 0 {
+        match cur {
+            Some(i) => i + 1,
+            None => 0,
+        }
+    } else {
+        match cur {
+            Some(i) if now - chapters[i].start > 2.0 => i,
+            Some(i) => i.checked_sub(1)?,
+            None => return None,
+        }
+    };
+    chapters.get(idx).map(|c| (idx, c.start))
+}
+
+/// Index of the chapter playing at `t`.
+pub fn chapter_at(chapters: &[Chapter], t: f64) -> Option<usize> {
+    chapters.iter().rposition(|c| c.start <= t + 0.25)
 }
 
 pub struct SeekReq {
@@ -375,6 +511,7 @@ pub fn spawn<P: AsRef<Path>>(
     let transform = crate::rotation::from_stream(&stream);
 
     let (decoder, active_hw) = open_video_decoder(&stream, hw_pref)?;
+    let chapters = read_chapters(&ictx);
 
     let (src_w, src_h) = transform.display_size(decoder.width(), decoder.height());
 
@@ -439,6 +576,7 @@ pub fn spawn<P: AsRef<Path>>(
         serial,
         stop,
         join: Some(join),
+        chapters,
     })
 }
 
@@ -872,9 +1010,8 @@ fn decode_loop(
             // lands exactly on (dst_w, dst_h).
             let (dst_w, dst_h) = unpack_dims(target_dims.load(Ordering::Acquire));
             let (sc_w, sc_h) = transform.pre_rotate_dims(dst_w, dst_h);
-            let mut out = match scaler.scale(src, sc_w, sc_h) {
-                Some(rgb) => build_rgb_frame(rgb, pts_secs, current_serial),
-                None => continue,
+            let Some(mut out) = scaler.convert(src, sc_w, sc_h, pts_secs, current_serial, YUV_OUT.load(Ordering::Relaxed) && transform == crate::rotation::Transform::None) else {
+                continue;
             };
             crate::rotation::rotate_frame(&mut out, transform);
             last_emitted_pts = pts_secs;
@@ -961,6 +1098,7 @@ pub(crate) fn build_rgb_frame(rgb: &VideoFrame, pts: f64, serial: i32) -> RgbFra
         pts,
         serial,
         data: buf,
+        yuv: None,
     }
 }
 
@@ -1043,9 +1181,8 @@ fn drain(
         };
         let (dst_w, dst_h) = unpack_dims(target_dims.load(Ordering::Acquire));
         let (sc_w, sc_h) = transform.pre_rotate_dims(dst_w, dst_h);
-        let mut out = match scaler.scale(src, sc_w, sc_h) {
-            Some(rgb) => build_rgb_frame(rgb, pts_secs, current_serial),
-            None => continue,
+        let Some(mut out) = scaler.convert(src, sc_w, sc_h, pts_secs, current_serial, YUV_OUT.load(Ordering::Relaxed) && transform == crate::rotation::Transform::None) else {
+            continue;
         };
         crate::rotation::rotate_frame(&mut out, transform);
         if send_with_stop(tx, out, stop, serial_atomic, current_serial).is_err() {
@@ -1090,6 +1227,7 @@ fn spawn_audio_only(
         f64::NAN // no duration (radio stream) → is_live in the player
     };
     const FPS: f64 = 30.0;
+    let chapters = read_chapters(ictx);
 
     let (tx, rx) = bounded::<RgbFrame>(8);
     let (seek_tx, seek_rx) = unbounded::<SeekReq>();
@@ -1161,6 +1299,7 @@ fn spawn_audio_only(
         serial,
         stop,
         join: Some(join),
+        chapters,
     })
 }
 
@@ -1235,5 +1374,30 @@ fn viz_frame(w: u32, h: u32, t: f64, serial: i32) -> RgbFrame {
         pts: t,
         serial,
         data,
+        yuv: None,
+    }
+}
+
+#[cfg(test)]
+mod chapter_tests {
+    use super::*;
+
+    fn ch(t: &[f64]) -> Vec<Chapter> {
+        t.iter().map(|&s| Chapter { start: s, title: String::new() }).collect()
+    }
+
+    #[test]
+    fn chapter_navigation() {
+        let c = ch(&[0.0, 60.0, 120.0]);
+        assert_eq!(chapter_step(&c, 10.0, 1), Some((1, 60.0)));
+        assert_eq!(chapter_step(&c, 60.0, 1), Some((2, 120.0)));
+        assert_eq!(chapter_step(&c, 130.0, 1), None);
+        // Back: >2 s into a chapter → its start; else previous.
+        assert_eq!(chapter_step(&c, 70.0, -1), Some((1, 60.0)));
+        assert_eq!(chapter_step(&c, 61.0, -1), Some((0, 0.0)));
+        assert_eq!(chapter_step(&c, 1.0, -1), None);
+        assert_eq!(chapter_at(&c, 59.9), Some(1));
+        assert_eq!(chapter_at(&c, 30.0), Some(0));
+        assert_eq!(chapter_step(&[], 0.0, 1), None);
     }
 }

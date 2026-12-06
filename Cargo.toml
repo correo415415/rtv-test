@@ -73,6 +73,12 @@ eframe = { version = "0.36", optional = true, default-features = false, features
     "default_fonts", # egui's embedded typography for the HUD
 ] }
 
+# Media keys / desktop media controls: MPRIS on Linux (pure-Rust
+# D-Bus via zbus — no libdbus to bundle), SMTC on Windows. Not on
+# Android/Termux (no session bus) nor macOS.
+[target.'cfg(any(windows, all(target_os = "linux", not(target_os = "android"))))'.dependencies]
+souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
+
 # libc: macOS ONLY, for the kitty protocol shm transport
 # (shm_open/ftruncate/mmap — there is no /dev/shm on Mac and POSIX
 # shm objects are only reachable via syscalls).

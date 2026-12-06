@@ -30,6 +30,13 @@ mod player;
 mod renderer;
 mod rotation;
 mod snapshot;
+mod stdin_spool;
+mod mediakeys;
+#[cfg(feature = "gui")]
+mod thumbs;
+#[cfg(feature = "gui")]
+mod gpu_video;
+mod color;
 mod source;
 mod stretch;
 mod subs;
@@ -53,8 +60,31 @@ struct Cli {
 
     /// Initial playback speed (0.5..=2.0); `[`/`]` change it while
     /// playing. Audio is time-stretched (same pitch).
-    #[arg(long, default_value_t = 1.0)]
-    speed: f64,
+    /// (Default: the last session's speed, else 1.0.)
+    #[arg(long)]
+    speed: Option<f64>,
+
+    /// Initial volume 0..=200 (default: the last session's, else 100).
+    #[arg(long)]
+    volume: Option<i32>,
+
+    /// Don't remember volume and speed between sessions.
+    #[arg(long)]
+    no_remember: bool,
+
+    /// Deinterlacing: auto (frames flagged interlaced) | yes | no.
+    /// `d` cycles it while playing.
+    #[arg(long, default_value = "auto")]
+    deinterlace: String,
+
+    /// Playlist: wrap around after the last entry (and n/p at the
+    /// ends).
+    #[arg(long)]
+    loop_playlist: bool,
+
+    /// Playlist: play the entries in random order.
+    #[arg(long)]
+    shuffle: bool,
 
     /// Continue where you left off: the position is saved on quit and
     /// restored next time (VOD only).
@@ -221,21 +251,44 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
-    if !(0.5..=2.0).contains(&cli.speed) {
+    if cli.speed.is_some_and(|s| !(0.5..=2.0).contains(&s)) {
         eprintln!("error: --speed must be between 0.5 and 2.0");
         std::process::exit(2);
     }
+    if cli.volume.is_some_and(|v| !(0..=200).contains(&v)) {
+        eprintln!("error: --volume must be between 0 and 200");
+        std::process::exit(2);
+    }
+    match color::Deinterlace::parse(&cli.deinterlace) {
+        Ok(m) => decoder::DEINTERLACE.store(m.as_u8(), std::sync::atomic::Ordering::Relaxed),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+    playback::settings::set_enabled(!cli.no_remember);
 
     // Playlist: several arguments, folders and YouTube playlist pages
     // expand into entries (resolved one at a time, when their turn
     // comes). A single plain argument behaves exactly as before.
-    let (entries, warns) = source::expand_inputs(&cli.paths);
+    let (mut entries, warns) = source::expand_inputs(&cli.paths);
+    if cli.shuffle {
+        source::shuffle(&mut entries);
+    }
     for w in &warns {
         eprintln!("{w}");
     }
     if entries.is_empty() {
         eprintln!("error: nothing to play");
         std::process::exit(1);
+    }
+    // `rtv -`: take the stdin pipe over NOW, before anything touches
+    // the terminal (the terminal takes stdin's place).
+    if entries.iter().any(|e| stdin_spool::is_stdin(e)) {
+        if let Err(e) = stdin_spool::take_stdin() {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
     }
 
     let mut prep = Prep {
@@ -278,8 +331,16 @@ fn main() -> Result<()> {
             Ok(c) => c,
             Err(e) => prep.fail(&e, 0),
         };
+        // The original stderr is taken out BEFORE `prep` moves into the
+        // closure: a window error must be printed where the user sees
+        // it (later entries don't silence again: `silenced` is set).
+        let saved_stderr = prep.saved_stderr.take();
         let result = gui::run(first, Box::new(move |idx| prep.config_for(idx).ok()));
+        stdin_spool::cleanup();
         if let Err(e) = result {
+            if let Some(s) = saved_stderr {
+                s.restore();
+            }
             eprintln!("error: {e:#}");
             std::process::exit(1);
         }
@@ -290,6 +351,7 @@ fn main() -> Result<()> {
     let mut forward = true;
     loop {
         let result = prep.config_for(idx).and_then(player::run);
+        let quit = matches!(result, Ok(player::Outcome::Quit));
         let next = match result {
             Ok(player::Outcome::Quit) => None,
             Ok(player::Outcome::Prev) => {
@@ -307,8 +369,12 @@ fn main() -> Result<()> {
                 if forward { Some(idx + 1) } else { idx.checked_sub(1) }
             }
         };
+        let len = prep.entries.len();
         match next {
-            Some(n) if n < prep.entries.len() => idx = n,
+            Some(n) if n < len => idx = n,
+            // --loop-playlist: wrap at both ends.
+            Some(_) if prep.cli.loop_playlist && len > 1 => idx = 0,
+            None if prep.cli.loop_playlist && len > 1 && !quit => idx = len - 1,
             _ => break,
         }
     }
@@ -328,6 +394,7 @@ fn main() -> Result<()> {
             }
         }
     }
+    stdin_spool::cleanup();
     if !prep.errors.is_empty() {
         if let Some(s) = prep.saved_stderr.take() {
             s.restore();
@@ -365,6 +432,14 @@ impl Prep {
         // Resolve the input (the first time BEFORE silencing stderr:
         // yt-dlp can take a while and fail, and its errors must be
         // visible). For local paths and direct URLs this runs nothing.
+        if stdin_spool::is_stdin(&arg) {
+            let url = stdin_spool::url().map_err(|e| anyhow::anyhow!("stdin: {e}"))?;
+            let mut src = source::resolve(&url, false, &self.cli.ytdl_format)?;
+            if let Some(af) = &self.cli.audio_file {
+                src.audio = Some(PathBuf::from(af));
+            }
+            return Ok(src);
+        }
         let mut src = source::resolve(&arg, self.cli.ytdl, &self.cli.ytdl_format)?;
         // --audio-file wins over yt-dlp's separate audio stream.
         if let Some(af) = &self.cli.audio_file {
@@ -448,13 +523,11 @@ impl Prep {
         } else {
             None
         };
-        // GUI mode doesn't use the terminal: keep stderr usable so
-        // window errors are visible.
-        #[cfg(feature = "gui")]
-        let keep = self.cli.gui;
-        #[cfg(not(feature = "gui"))]
-        let keep = false;
-        self.silence(keep)?;
+        // stderr goes to /dev/null in GUI mode too (as before the
+        // playlist refactor): libav/hwdec chatter must not leak into
+        // the launching shell. Fatal errors stay visible: main restores
+        // the original stderr before printing them.
+        self.silence(false)?;
 
         // --sub semantics:
         //   * absent           → NO subtitles (SubMode::Off)
@@ -481,7 +554,7 @@ impl Prep {
             }
         };
         // External subtitles next to a local video join the `j` cycle.
-        let auto_subs = if !source::is_url(&arg) && !matches!(sub_mode, player::SubMode::File(_)) {
+        let auto_subs = if !source::is_url(&arg) && !stdin_spool::is_stdin(&arg) && !matches!(sub_mode, player::SubMode::File(_)) {
             subs::find_external(std::path::Path::new(&arg))
         } else {
             Vec::new()
@@ -503,8 +576,21 @@ impl Prep {
             sid: cli.sid,
             slang: cli.slang.clone(),
             chat,
-            speed: cli.speed,
-            resume_key: cli.resume.then(|| playback::resume::key_for(&arg)),
+            // Previous entry of this run > explicit option > last
+            // session > default.
+            speed: playback::settings::session()
+                .map(|s| s.1)
+                .or(cli.speed)
+                .or_else(|| playback::settings::load().speed)
+                .unwrap_or(1.0),
+            volume: playback::settings::session()
+                .map(|s| s.0)
+                .or(cli.volume)
+                .or_else(|| playback::settings::load().volume)
+                .unwrap_or(100),
+            playlist_names: if n > 1 { self.entries.iter().map(|e| source::display_name(e)).collect() } else { Vec::new() },
+            playlist_loop: cli.loop_playlist && n > 1,
+            resume_key: (cli.resume && !stdin_spool::is_stdin(&arg)).then(|| playback::resume::key_for(&arg)),
             auto_subs,
             playlist: (n > 1).then_some((idx, n)),
             media_name: snapshot::name_for(&arg),
@@ -522,6 +608,7 @@ impl Prep {
             s.restore();
         }
         eprintln!("error: {e:#}");
+        stdin_spool::cleanup();
         if self.ff_ready && source::is_url(&self.entries[idx]) {
             eprintln!(
                 "(network input: the stream URL may have expired or be \

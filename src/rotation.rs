@@ -223,6 +223,7 @@ mod tests {
             pts: 0.0,
             serial: 0,
             data: pix.iter().flatten().copied().collect(),
+            yuv: None,
         }
     }
 

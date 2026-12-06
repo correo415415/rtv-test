@@ -247,6 +247,32 @@ const MEDIA_EXTS: &[&str] = &[
     "3gp", "mp3", "flac", "ogg", "opus", "m4a", "wav", "aac", "wma",
 ];
 
+/// Fisher-Yates with a clock-seeded xorshift (no rand crate).
+pub fn shuffle<T>(v: &mut [T]) {
+    let mut x = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        | 1;
+    for i in (1..v.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+}
+
+/// Short name of an entry for lists: file name, or the URL.
+pub fn display_name(arg: &str) -> String {
+    if is_url(arg) {
+        return arg.to_string();
+    }
+    std::path::Path::new(arg)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| arg.to_string())
+}
+
 /// Expands the command-line inputs into playlist entries:
 ///   * a folder → its media files (by extension, natural order;
 ///     not recursive);

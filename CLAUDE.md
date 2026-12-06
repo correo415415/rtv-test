@@ -14,7 +14,7 @@ cargo build --release                      # binario oficial (lto=fat, panic=abo
 cargo build --profile sandbox              # iteración rápida (sin LTO fat)
 cargo build --release --features gui       # + ventana eframe/wgpu/egui (`rtv --gui`)
 cargo build --no-default-features --features pulse   # Termux/Android (sin cpal)
-cargo test --locked                        # 79 tests unitarios (clock, stretch, playback, snapshot, source, hls, hlsdvr, subs, tracks, twitch, rotation, info, chat, renderer, config, terminfo)
+cargo test --locked                        # 87 tests unitarios (clock, stretch, playback, snapshot, source, hls, hlsdvr, subs, tracks, twitch, rotation, info, chat, renderer, config, terminfo, color, decoder, stdin_spool)
 python3 tests/run_all.py [target/release/rtv] [-k patrón] [--quick]   # integración en pty real (necesita ffmpeg en PATH, pyte)
 cargo clippy --release --all-targets [--features gui | --no-default-features --features pulse]   # 0 avisos: mantenerlo
 ```
@@ -44,7 +44,12 @@ cargo clippy --release --all-targets [--features gui | --no-default-features --f
 | `playback.rs` | **Núcleo compartido** terminal/GUI: `Pipeline::open` (relojes + audio + decoder + gate), `AudioGate`, `seek_window`, `plan_frame` (aritmética ffplay: Show/Late/Wait, escalada por la velocidad), `LiveCatchup` (→ `CatchupStep{jump, speed, user_speed_reset}`), `SPEED_STEPS`/`next_speed`/`apply_speed`, `AbLoop`, `resume` (fichero `pos\tclave` en `$RTV_STATE_DIR` / `$XDG_STATE_HOME/rtv` / `%LOCALAPPDATA%\rtv`, 200 entradas; se guarda si 10 s < pos < dur−10, se borra al acabar), `probe_tracks`, `fmt_time`, `wall_now_f64`. |
 | `player.rs` | Frontend terminal: `TerminalGuard` (raw, alt-screen, ratón, DECAWM off), bucle principal (input → hold → frame → sync → render → subs → HUD), layout, HUD con caché (+ `extra`: ⏩velocidad, 🔁A-B, [i/n]), resize, refine de calidad, pistas, página de ayuda (`?`/F1: `renderer.suppressed` + `HELP_VISIBLE` callan vídeo/HUD/subs; al cerrar se reutiliza el camino de resize). Velocidad: `user_speed` vs `applied_speed` (1.05 del catch-up), se aplica **tras** procesar los comandos. Paso de frame: pausa + `show_one_frame_paused` (atrás = `refine_at(pts − 1.5 frames)`), `step_realign` → al reanudar `master.set` + `audio.seek` + hold (como un aterrizaje). `SeekAbs` (reanudar, A-B) aterriza en keyframe ≤ target. Subs de imagen: `burn_bitmap_subs` antes de cada `draw` de frame nuevo. Define `Config`, `SubMode` y `Outcome`. |
 | `config.rs` | `~/.config/rtv/config.toml` (`$XDG_CONFIG_HOME`, `%APPDATA%`, `RTV_CONFIG=ruta\|none`): subconjunto TOML plano sin crate; cada clave se convierte en `--opción` insertada ANTES de los args reales (clap se queda con el último → la CLI manda). Errores = warnings, nunca impiden reproducir. |
-| `gui.rs` | Frontend ventana (feature `gui`): `PlayerCore::step()` replica la disciplina de `player.rs` sin terminal (velocidad, catch-up, paso de frame, A-B, reanudar, captura, desfase de audio; **sin subtítulos**); `RtvApp` (eframe) sube el RGB como textura y dibuja OSD egui. Teclas de carácter (`[ ] . , + -`…) por `Event::Text` (independiente del layout). Lista: winit solo admite **un** event loop por proceso → `switch_entry` reabre el `PlayerCore` dentro de la misma ventana (pide la entrada a `main` con el `EntrySource`). Teclas extra: PgUp/PgDn ±60 s, f, m, rueda=volumen, doble clic. Chat en `egui::Panel::right` (el vídeo/OSD usan el `screen` que queda). |
+| `gui.rs` | Frontend ventana (feature `gui`): `PlayerCore::step()` replica la disciplina de `player.rs` sin terminal (velocidad, catch-up, paso de frame, A-B, reanudar, captura, desfase de audio; subtítulos de texto y de imagen, desfase de subs, cambio de pista de audio con `a`/`#`); `RtvApp` (eframe) sube el RGB como textura y dibuja OSD egui. Teclas de carácter (`[ ] . , + -`…) por `Event::Text` (independiente del layout). Lista: winit solo admite **un** event loop por proceso → `switch_entry` reabre el `PlayerCore` dentro de la misma ventana (pide la entrada a `main` con el `EntrySource`). Teclas extra: PgUp/PgDn ±60 s, f, m, rueda=volumen, doble clic. Chat en `egui::Panel::right` (el vídeo/OSD usan el `screen` que queda). |
+| `color.rs` | Colorimetría para `Scaler` (decoder) y `snapshot::convert`: `info(frame)` → matriz `SWS_CS_*` (sin etiqueta: ≥720p = 709, si no 601), rango, HDR (PQ/HLG); `configure` (`sws_setColorspaceDetails`); HDR → RGB48 + `tonemap_rgb48` (LUT EOTF → 2020→709 → roll-off → sRGB); desentrelazado propio con `field_view` (vista de un campo, el escalado vertical hace el resto; el FFmpeg de CI no lleva avfilter) y `Deinterlace` auto/yes/no (`decoder::DEINTERLACE`); `YuvMeta` + `yuv_to_rgb` (matriz 3×4 del shader de la GUI) + `yuv_frame_to_rgb` (fallback CPU). |
+| `gpu_video.rs` | GUI: con `decoder::YUV_OUT` el decoder solo escala y entrega YUV420P (`RgbFrame.yuv = Some`); tres texturas R8 + shader WGSL con la matriz/rango del frame, pintado con `egui_wgpu::Callback` (el OSD queda encima). Frames RGB (HDR, rotados, fuentes RGB, mientras hay subs de imagen activos) siguen por la textura egui. `YUV_OUT` se pone **antes** de abrir el pipeline (la cola tiene segundos de frames); si wgpu no está, `pump` convierte en CPU. `RTV_GPU_YUV=0` lo desactiva. |
+| `thumbs.rs` | GUI: miniaturas al pasar el ratón por la barra (VOD). Hilo `rtv-thumbs` con su propio demuxer + decoder SW (arranca en el primer hover), solo atiende la última petición, keyframe ≤ t a 160 px con `snapshot::convert` + rotación, caché por cubeta (dur/150, ≥1 s, 300 entradas). |
+| `mediakeys.rs` | Teclas multimedia / controles del escritorio con `souvlaki` (zbus): MPRIS en Linux (no Android) con nombre `rtv.instance<pid>`, SMTC en Windows (ventana oculta propia en un hilo); stub en el resto. Global `with(f)`; `poll()` → `MediaCmd`, `update` solo manda cambios (estado o salto > 1.5 s). `RTV_NO_MEDIA_KEYS=1`. |
+| `stdin_spool.rs` | `rtv -`: al arrancar mueve el pipe de fd 0 a otro fd y pone `/dev/tty` (`CONIN$`) en su sitio; un hilo vuelca el pipe a un temporal (borrado al momento en Unix) y un servidor HTTP en 127.0.0.1 lo sirve con Range (mientras llega: `206` + `Content-Range: bytes N-` sin total). Así cada consumidor abre su propio contexto. Sin `--resume` ni subs automáticos. |
 | `clock.rs` | `FfClock` (pts + instante, serial, `anchored`, `staleness`, `retarget`, `force_anchor`, `speed`: `now = pts + min(elapsed, staleness) × speed`; `set_speed` re-ancla en la posición actual → sin salto), `MasterClock` (audio si hay, si no vídeo; `set_speed` a ambos), `compute_target_delay` (ffplay + corrección suave propia), `vp_duration`. |
 | `decoder.rs` | Hilo `rtv-decoder`: demux + decode + `sws_scale` a RGB24 + rotación. `DecoderHandle` (canal acotado por presupuesto ~48 MB, 4..64 frames; seeks por canal unbounded; resize atómico `AtomicU64`; `stop()` con join acotado 500 ms). Fallback HW→SW a mitad de stream. Generador de visualización sintética para ficheros **solo audio**. |
 | `hwdec.rs` | Único sitio con FFI hwaccel: `HwPref`, orden por plataforma (CUDA primero si hay NVIDIA), `try_enable`, `get_format_cb` (estático `EXPECTED_HW_FMT` → un solo decoder por proceso), `transfer_to_ram` (NV12), diagnósticos volcados al salir con `--verbose`. |
@@ -125,7 +130,8 @@ saltos con umbral 1 s, el comportamiento anterior a 1.05x) · `RTV_LIVE_CUSHION=
 `RTV_ABR=0` (sin bajada automática de calidad) · `RTV_BLOCKS_FULL=1` · `RTV_LIVE_START_SEGS=N` (fragmentos tras el borde al arrancar
 un directo, def. 1) · `RTV_DVR_DEBUG=1` (traza del DVR; ver stderr solo con `--verbose`) ·
 `RTV_YTDLP=ruta` · `RTV_SIXEL_PALETTE=fixed` · `RTV_NO_TERM_QUERY=1` · `RTV_CONFIG=ruta|none` ·
-`RTV_STATE_DIR=dir` (fichero de `--resume`) · `RTV_SCREENSHOT_DIR=dir` ·
+`RTV_STATE_DIR=dir` (ficheros `resume` y `settings` = volumen/velocidad de la última sesión; `--no-remember`) ·
+`RTV_NO_MEDIA_KEYS=1` · `RTV_GPU_YUV=0` (GUI: YUV→RGB en CPU) · `RTV_SCREENSHOT_DIR=dir` ·
 tests: `RTV_BIN`, `RTV_GUI_DISPLAY`, `RTV_MPV_MAX_RATIO`, `RTV_KEEP_TMP=1` (integration_live_hls,
 integration_playback), `RTV_EXPECT_CATCHUP=1` (integration_live_hls: exige que actúe el catch-up).
 Con `RTV_SYNC_LOG` en directo se escribe además `# LAT wall= pts= lat= ahead=` ~1/s (latencia real por PDT);
@@ -136,7 +142,10 @@ Teclas de directo: `l`/End = ir al directo, `v`/`V` = bajar/subir calidad, `c` =
 `?`/F1 = ayuda (terminal y GUI). Reproducción (terminal y GUI salvo subs): `[`/`]` velocidad
 (0.5–2, pasos `SPEED_STEPS`), Retroceso = 1x, `.`/`,` paso de frame, `b` A-B (solo VOD), `-`/`+`/`=`
 desfase de audio ±50 ms, `z`/`x` desfase de subs ±50 ms (solo terminal), `s` captura PNG, `n`/`p`
-(`>`/`<`) lista. CLI: `--speed`, `--resume` (también en config.toml).
+(`>`/`<`) lista, `Tab` vista de la lista, RePág/AvPág capítulo ±1 (sin capítulos ±60 s), `d`
+desentrelazado auto/sí/no, `a`/`j`/`z`/`x` también en la GUI. CLI: `--speed`, `--resume`, `--volume`,
+`--no-remember`, `--deinterlace`, `--loop-playlist`, `--shuffle`, `-` = stdin (también en config.toml).
+Precedencia de volumen/velocidad: sesión en curso (lista) > CLI > fichero `settings` > defecto.
 
 ## Directos HLS (aprendido midiendo con Twitch, 2026-12-06)
 
@@ -207,6 +216,9 @@ desfase de audio ±50 ms, `z`/`x` desfase de subs ±50 ms (solo terminal), `s` c
   AV1: el decoder por defecto (libdav1d) no expone hwaccel → se prueba el nativo `av1`.
 - `release` usa `panic=abort`: el hook de `main.rs` restaura la terminal y escribe en `/dev/tty`.
 - Los `eprintln!` durante la reproducción van a `/dev/null` salvo `--verbose`.
+  También en la GUI: `main` saca `saved_stderr` de `Prep` antes de moverlo al closure de entradas
+  y lo restaura si `gui::run` falla (si no, el error de ventana se perdía). Las sondas de terminal
+  (`query_graphics`, `probe_cell_px`) leen stdin y se tragaban teclas: se hacen una vez por proceso.
 - Windows: nunca sondear CSI 16t fuera de Windows Terminal; `GetStdHandle` declarado con la misma
   firma en `main.rs` y `terminfo.rs`.
 
@@ -228,12 +240,15 @@ Resuelto el 2026-12-06 (mejoras 2 y 12-18): velocidad 0.5-2x con time-stretch WS
 externos, desfase de audio/subs. Tests: `tests/integration_playback.py` y la variante
 `integration_live_catchup` de `run_all.py`. Migración a FFmpeg 8.1.4 fusionada en `main` (CI 7/7).
 
+Resuelto el 2026-12-06 (revisión de mejoras): colorimetría + HDR + desentrelazado (`color.rs`),
+GUI con subs/desfase/pistas/miniaturas/YUV en GPU, capítulos, teclas multimedia, stdin, lista en
+bucle/aleatoria/vista, volumen y velocidad recordados. PGS real probado: `tests/integration_pgs.py`
+escribe un `.sup` a mano (PCS/WDS/PDS/ODS con RLE) y lo mete en un MKV. Tests nuevos en build.yml
+(job linux, paso "Feature tests").
+
 Pendiente:
-- GUI: escalado/conversión YUV→RGB en GPU (shader wgpu propio); hoy sws escala al tamaño de ventana
-  y egui convierte RGB→RGBA en CPU al subir la textura.
-- GUI: subtítulos (ni texto ni imagen; el desfase de subs y los subs de imagen son solo terminal).
-- Subs de imagen probados solo con tests unitarios (mezcla/paleta); falta probarlos con un PGS/DVD
-  real (ffmpeg no sabe generar subs de imagen desde texto para un fixture).
+- Chat de otras plataformas (YouTube, Kick).
+- GUI: el escalado sigue en CPU (sws al tamaño de ventana); solo la conversión de color va en GPU.
 
 Resuelto (2026-12-06): "← en directo con audio tarda 2-3 s" — medido en Twitch con audio: ←/→ aterrizan
 en 30-130 ms, sin parones > 0.4 s, avdiff de pocos ms. Integración: el fixture h264 de `run_all.py` usa

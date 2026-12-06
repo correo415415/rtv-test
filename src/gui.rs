@@ -22,7 +22,10 @@
 //!
 //! mpv-style UX:
 //!   * space = pause, ←/→ = seek ±5 s, ↑/↓ = volume ±5,
-//!     PgUp/PgDn = ±60 s, f = fullscreen, m = mute, q/Esc = quit.
+//!     PgUp/PgDn = next/previous chapter (±60 s without chapters),
+//!     f = fullscreen, m = mute, q/Esc = quit, a = audio track,
+//!     j = subtitles (text drawn by egui, bitmap burned into the
+//!     frame), z/x = subtitle offset, d = deinterlace, Tab = playlist.
 //!   * Bottom OSD with a clickable/draggable progress bar, times and
 //!     status; auto-hides after 2.5 s without mouse activity (the
 //!     cursor hides with it), reappears on movement.
@@ -109,6 +112,14 @@ struct PlayerCore {
     /// Messages for the OSD raised inside `step()` (the app drains
     /// them into its flash pill).
     notes: Vec<String>,
+
+    // --- Tracks (same cycle as player.rs) ---
+    audio_tracks: Vec<crate::tracks::TrackInfo>,
+    cur_audio_pos: usize,
+    no_audio: bool,
+    sub_cycle: playback::SubCycle,
+    sub_track: Option<crate::subs::SubTrack>,
+    sub_offset_ms: i32,
 }
 
 impl PlayerCore {
@@ -116,7 +127,8 @@ impl PlayerCore {
         // Opening SHARED with player.rs (playback::Pipeline): clocks
         // with staleness, audio honoring --aid/--alang, master clock,
         // decoder, is_live and the startup gate.
-        let (audio_tracks, _subs) = playback::probe_tracks(cfg);
+        let (audio_tracks, sub_tracks) = playback::probe_tracks(cfg);
+        let (sub_cycle, sub_track) = playback::SubCycle::new(cfg, &sub_tracks);
         let Pipeline {
             dec,
             audio,
@@ -128,7 +140,15 @@ impl PlayerCore {
             max_frame_dur,
             gate,
         } = Pipeline::open(cfg, &audio_tracks, dst_w, dst_h)?;
+        let cur_audio_pos = audio
+            .as_ref()
+            .and_then(|a| a.track_index)
+            .and_then(|si| audio_tracks.iter().position(|t| t.stream_index == si))
+            .unwrap_or(0);
 
+        crate::mediakeys::with(|k| {
+            k.set_media(&crate::source::display_name(&cfg.path.to_string_lossy()), if is_live { f64::NAN } else { dec.duration })
+        });
         Ok(Self {
             dec,
             audio,
@@ -140,7 +160,7 @@ impl PlayerCore {
             live_start_pts: None,
             max_live_pts: f64::NEG_INFINITY,
             catchup: playback::LiveCatchup::new(is_live),
-            volume: 100,
+            volume: cfg.volume.clamp(0, 200),
             muted: false,
             frame_timer: wall_now_f64(),
             last_shown_pts: 0.0,
@@ -165,13 +185,20 @@ impl PlayerCore {
             media_name: cfg.media_name.clone(),
             resume_key: cfg.resume_key.clone(),
             notes: Vec::new(),
+            audio_tracks,
+            cur_audio_pos,
+            no_audio: cfg.no_audio,
+            sub_cycle,
+            sub_track,
+            sub_offset_ms: 0,
         }
         .started())
     }
 
-    /// Initial speed and --resume (after the pipeline is open).
+    /// Initial speed/volume and --resume (after the pipeline is open).
     fn started(mut self) -> Self {
         self.refresh_speed();
+        self.apply_volume();
         if let (Some(key), false) = (self.resume_key.as_deref(), self.is_live) {
             if let Some(p) = playback::resume::load(key).filter(|p| *p < self.dec.duration - 5.0) {
                 self.seek_impl(p, true);
@@ -257,9 +284,94 @@ impl PlayerCore {
         }
     }
 
-    /// Extra OSD tags: speed and A-B loop.
+    /// `a` / `A`: hot audio track switch (same protocol as player.rs:
+    /// master.set(now) + switch_track; the video holds until the new
+    /// track's first chunk anchors the clock).
+    fn cycle_audio(&mut self, dir: i32) -> String {
+        if self.no_audio || self.audio_tracks.is_empty() {
+            return "Audio: no audio".to_string();
+        }
+        let n = self.audio_tracks.len();
+        if n < 2 {
+            return format!("Audio: {} (only track)", self.audio_tracks[0].label());
+        }
+        self.cur_audio_pos = (self.cur_audio_pos as i64 + i64::from(dir)).rem_euclid(n as i64) as usize;
+        let track = &self.audio_tracks[self.cur_audio_pos];
+        if let Some(a) = self.audio.as_ref() {
+            let now_t = self.master.now().max(0.0);
+            self.master.set(now_t);
+            a.switch_track(track.stream_index, now_t);
+            self.pending_audio_landing = false;
+            self.frame_timer = wall_now_f64();
+            if self.master.is_paused() {
+                self.show_one_frame_paused = false;
+            }
+        }
+        format!("Audio [{}/{n}]: {}", self.cur_audio_pos + 1, track.label())
+    }
+
+    /// `j` / `J`: subtitle cycle (Off → external → embedded).
+    fn cycle_subs(&mut self, dir: i32) -> String {
+        match self.sub_cycle.cycle(dir) {
+            None => "Subs: no tracks".to_string(),
+            Some((t, msg)) => {
+                self.sub_track = t;
+                msg
+            }
+        }
+    }
+
+    fn set_sub_offset(&mut self, delta_ms: i32) -> String {
+        self.sub_offset_ms = (self.sub_offset_ms + delta_ms).clamp(-60_000, 60_000);
+        format!("Subtitle offset: {:+} ms", self.sub_offset_ms)
+    }
+
+    fn sub_offset(&self) -> f64 {
+        f64::from(self.sub_offset_ms) / 1000.0
+    }
+
+    /// Text subtitle visible now (bitmap tracks are burned instead).
+    fn sub_text(&self) -> Option<String> {
+        let t = self.sub_track.as_ref().filter(|t| !t.bitmap)?;
+        t.query(self.last_shown_pts - self.sub_offset()).filter(|s| !s.trim().is_empty())
+    }
+
+    /// PgUp / PgDn: next / previous chapter, ±60 s without chapters.
+    fn chapter(&mut self, dir: i32) -> String {
+        if self.is_live || self.dec.chapters.is_empty() {
+            self.seek_rel(60.0 * f64::from(dir));
+            return format!("{}60 s", if dir > 0 { "+" } else { "-" });
+        }
+        let now = self.master.now();
+        let now = if now.is_finite() { now } else { self.last_shown_pts };
+        match crate::decoder::chapter_step(&self.dec.chapters, now, dir) {
+            Some((i, t)) => {
+                self.seek_impl(t, true);
+                let title = &self.dec.chapters[i].title;
+                let sep = if title.is_empty() { "" } else { ": " };
+                format!("Chapter {}/{}{sep}{title}", i + 1, self.dec.chapters.len())
+            }
+            None => format!("Chapter: already at the {} one", if dir > 0 { "last" } else { "first" }),
+        }
+    }
+
+    /// Chapter starts as bar fractions (VOD).
+    fn chapter_marks(&self) -> Vec<f32> {
+        let d = self.dec.duration;
+        if self.is_live || !d.is_finite() || d <= 0.0 {
+            return Vec::new();
+        }
+        self.dec.chapters.iter().map(|c| (c.start / d) as f32).filter(|f| *f > 0.0 && *f < 1.0).collect()
+    }
+
+    /// Extra OSD tags: speed, A-B loop, chapter.
     fn status_tags(&self) -> String {
         let mut e = String::new();
+        if !self.is_live && self.dec.chapters.len() > 1 {
+            if let Some(c) = crate::decoder::chapter_at(&self.dec.chapters, self.last_shown_pts) {
+                e.push_str(&format!("§{}/{} ", c + 1, self.dec.chapters.len()));
+            }
+        }
         if (self.applied_speed - 1.0).abs() > 1e-6 {
             e.push_str(&format!("⏩{}", playback::speed_label(self.applied_speed)));
         }
@@ -697,6 +809,14 @@ struct Actions {
     audio_offset: i32,
     /// n / p: next / previous playlist entry.
     playlist: i32,
+    /// a / A: audio track; j / J: subtitles.
+    audio_track: i32,
+    subs: i32,
+    sub_offset: i32,
+    deinterlace: bool,
+    /// PgUp / PgDn.
+    chapter: i32,
+    toggle_playlist: bool,
 }
 
 struct RtvApp {
@@ -704,6 +824,11 @@ struct RtvApp {
     title_base: String,
     /// Texture of the current video frame (updated on every Frame).
     tex: Option<egui::TextureHandle>,
+    /// GPU YUV path available (gpu_video installed, `RTV_GPU_YUV` != 0).
+    gpu_yuv: bool,
+    /// Latest frame when it came as YUV (drawn by gpu_video's paint
+    /// callback instead of `tex`), with its upload id.
+    yuv_frame: Option<(Arc<RgbFrame>, u64)>,
     /// Dims requested from the decoder (video fit to the window, px).
     fit_w: u32,
     fit_h: u32,
@@ -726,6 +851,14 @@ struct RtvApp {
     next_entry: EntrySource,
     /// Close already requested (resume saved once).
     closing: bool,
+    /// Every entry's name (Tab page) and --loop-playlist.
+    playlist_names: Vec<String>,
+    playlist_loop: bool,
+    playlist_visible: bool,
+    /// Bar-hover thumbnails (VOD; the worker starts on first hover)
+    /// and the texture of the one shown (with its bucket key).
+    thumbs: Option<crate::thumbs::Thumbs>,
+    thumb_tex: Option<(i64, egui::TextureHandle)>,
 }
 
 /// Resolves playlist entry `idx` into a Config (None = unplayable).
@@ -739,9 +872,13 @@ impl RtvApp {
     fn switch_entry(&mut self, ctx: &egui::Context, from: usize, dir: i32) -> bool {
         let Some((_, n)) = self.playlist else { return false };
         let mut idx = from as i64;
-        loop {
+        // Remember volume/speed now: config_for() reads them.
+        playback::settings::store(self.core.volume, self.core.user_speed);
+        for _ in 0..n {
             idx += i64::from(dir.signum());
-            if idx < 0 || idx >= n as i64 {
+            if self.playlist_loop {
+                idx = idx.rem_euclid(n as i64);
+            } else if idx < 0 || idx >= n as i64 {
                 return false;
             }
             let Some(cfg) = (self.next_entry)(idx as usize) else { continue };
@@ -767,6 +904,9 @@ impl RtvApp {
             self.fit_w = 0;
             self.fit_h = 0;
             self.tex = None;
+            self.yuv_frame = None;
+            self.thumbs = None;
+            self.thumb_tex = None;
             if self.chat.as_ref().map(|c| c.channel.as_str()) != cfg.chat.as_deref() {
                 self.chat = cfg.chat.as_deref().map(crate::chat::Chat::start);
                 self.chat_visible = self.chat.is_some();
@@ -777,6 +917,7 @@ impl RtvApp {
             ctx.request_repaint();
             return true;
         }
+        false
     }
 
     fn osd_visible(&self) -> bool {
@@ -809,6 +950,28 @@ impl RtvApp {
         for _ in 0..8 {
             match self.core.step() {
                 StepResult::Frame => {
+                    let off = self.core.sub_offset();
+                    let src = self.core.dec.source_size;
+                    // Bitmap subs are blended into RGB on the CPU: while
+                    // a bitmap track is on, ask the decoder for RGB.
+                    let bitmap_subs = self.core.sub_track.as_ref().is_some_and(|t| t.bitmap);
+                    crate::decoder::YUV_OUT.store(self.gpu_yuv && !bitmap_subs, std::sync::atomic::Ordering::Relaxed);
+                    if !self.gpu_yuv {
+                        if let Some(f) = self.core.current.as_mut().filter(|f| f.yuv.is_some()) {
+                            crate::color::yuv_frame_to_rgb(f);
+                        }
+                    }
+                    if let Some(f) = self.core.current.as_mut() {
+                        playback::burn_bitmap_subs(f, self.core.sub_track.as_ref(), off, src);
+                    }
+                    if self.core.current.as_ref().is_some_and(|f| f.yuv.is_some()) {
+                        if let Some(f) = self.core.current.take() {
+                            let id = self.yuv_frame.as_ref().map_or(1, |(_, id)| id + 1);
+                            self.yuv_frame = Some((Arc::new(f), id));
+                        }
+                        return Some(Duration::ZERO);
+                    }
+                    self.yuv_frame = None;
                     if let Some(f) = self.core.current.as_ref() {
                         let img = egui::ColorImage::from_rgb(
                             [f.width as usize, f.height as usize],
@@ -860,7 +1023,10 @@ impl RtvApp {
                 a.seek_rel = Some(-5.0);
             }
             if i.key_pressed(Key::PageUp) {
-                a.seek_rel = Some(60.0);
+                a.chapter = 1;
+            }
+            if i.key_pressed(Key::Tab) {
+                a.toggle_playlist = true;
             }
             if i.key_pressed(Key::L) || i.key_pressed(Key::End) {
                 a.go_live = true;
@@ -875,7 +1041,7 @@ impl RtvApp {
                 a.quality = if i.modifiers.shift { -1 } else { 1 };
             }
             if i.key_pressed(Key::PageDown) {
-                a.seek_rel = Some(-60.0);
+                a.chapter = -1;
             }
             if i.key_pressed(Key::ArrowUp) {
                 a.vol_delta += 5;
@@ -905,6 +1071,13 @@ impl RtvApp {
                             '-' => a.audio_offset -= 50,
                             'n' | 'N' | '>' => a.playlist = 1,
                             'p' | 'P' | '<' => a.playlist = -1,
+                            'a' | '#' => a.audio_track = 1,
+                            'A' => a.audio_track = -1,
+                            'j' => a.subs = 1,
+                            'J' => a.subs = -1,
+                            'x' | 'X' => a.sub_offset += 50,
+                            'z' | 'Z' => a.sub_offset -= 50,
+                            'd' | 'D' => a.deinterlace = true,
                             _ => {}
                         }
                     }
@@ -983,13 +1156,35 @@ impl RtvApp {
     }
 
     /// Applies the collected actions to the core/window.
-    fn apply_actions(&mut self, ctx: &egui::Context, a: Actions) {
+    fn apply_actions(&mut self, ctx: &egui::Context, mut a: Actions) {
+        // Desktop media keys (MPRIS / SMTC).
+        for m in crate::mediakeys::with(|k| k.poll()).unwrap_or_default() {
+            use crate::mediakeys::MediaCmd;
+            let paused = self.core.master.is_paused();
+            match m {
+                MediaCmd::Toggle => a.toggle_pause = true,
+                MediaCmd::Play if paused => a.toggle_pause = true,
+                MediaCmd::Pause if !paused => a.toggle_pause = true,
+                MediaCmd::Play | MediaCmd::Pause => {}
+                MediaCmd::Next => a.playlist = 1,
+                MediaCmd::Prev => a.playlist = -1,
+                MediaCmd::Stop => a.quit = true,
+                MediaCmd::SeekBy(d) => a.seek_rel = Some(d),
+                MediaCmd::SetPosition(p) if !self.core.is_live => self.core.seek_impl(p, true),
+                MediaCmd::SetPosition(_) => {}
+            }
+        }
+        crate::mediakeys::with(|k| {
+            let pos = if self.core.is_live { 0.0 } else { self.core.last_shown_pts };
+            k.update(!self.core.master.is_paused(), pos, Instant::now())
+        });
         if a.touched {
             self.last_activity = Instant::now();
         }
         if a.quit && !self.closing {
             self.closing = true;
             self.core.save_resume(false);
+            playback::settings::store(self.core.volume, self.core.user_speed);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if a.toggle_pause {
@@ -1064,9 +1259,42 @@ impl RtvApp {
             let msg = self.core.set_audio_offset(a.audio_offset);
             self.flash_msg(msg);
         }
+        if a.audio_track != 0 {
+            let msg = self.core.cycle_audio(a.audio_track);
+            self.flash_msg(msg);
+        }
+        if a.subs != 0 {
+            let msg = self.core.cycle_subs(a.subs);
+            self.flash_msg(msg);
+        }
+        if a.sub_offset != 0 {
+            let msg = self.core.set_sub_offset(a.sub_offset);
+            self.flash_msg(msg);
+        }
+        if a.deinterlace {
+            use crate::color::Deinterlace;
+            let m = Deinterlace::from_u8(crate::decoder::DEINTERLACE.load(Ordering::Relaxed)).next();
+            crate::decoder::DEINTERLACE.store(m.as_u8(), Ordering::Relaxed);
+            self.flash_msg(format!("Deinterlace: {}", m.label()));
+        }
+        if a.chapter != 0 {
+            let msg = self.core.chapter(a.chapter);
+            self.flash_msg(msg);
+        }
+        if a.toggle_playlist {
+            if self.playlist.is_some() {
+                self.playlist_visible = !self.playlist_visible;
+                self.help_visible = false;
+            } else {
+                self.flash_msg("Playlist: single file".to_string());
+            }
+        }
+        if a.toggle_help {
+            self.playlist_visible = false;
+        }
         if a.playlist != 0 {
             match self.playlist {
-                Some((i, n)) if (a.playlist > 0 && i + 1 < n) || (a.playlist < 0 && i > 0) => {
+                Some((i, n)) if self.playlist_loop || (a.playlist > 0 && i + 1 < n) || (a.playlist < 0 && i > 0) => {
                     self.core.save_resume(false);
                     self.switch_entry(ctx, i, a.playlist);
                 }
@@ -1131,6 +1359,7 @@ impl eframe::App for RtvApp {
             }
             if !self.closing {
                 self.closing = true;
+                playback::settings::store(self.core.volume, self.core.user_speed);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             return;
@@ -1182,6 +1411,32 @@ impl eframe::App for RtvApp {
         let (frac, cur, total) = self.core.progress();
         let hover_pos = self.last_cursor;
         let dragging = self.dragging_bar;
+        // Bar hover → preview thumbnail (VOD only).
+        let mut thumb: Option<(egui::TextureId, egui::Vec2)> = None;
+        if osd_vis && !self.core.is_live && total > 0.0 {
+            if let Some(p) = hover_pos.filter(|p| bar_hit.contains(*p)) {
+                let hf = ((p.x - bar_track.left()) / bar_track.width().max(1.0)).clamp(0.0, 1.0);
+                let media = self.core.media.clone();
+                let th = self.thumbs.get_or_insert_with(|| crate::thumbs::Thumbs::start(media, total));
+                if let Some((key, f)) = th.get(total * f64::from(hf)) {
+                    if self.thumb_tex.as_ref().map(|(k, _)| *k) != Some(key) {
+                        let img = egui::ColorImage::from_rgb([f.width as usize, f.height as usize], &f.data);
+                        match self.thumb_tex.as_mut() {
+                            Some((k, t)) => {
+                                t.set(img, egui::TextureOptions::LINEAR);
+                                *k = key;
+                            }
+                            None => {
+                                self.thumb_tex = Some((key, ctx.load_texture("thumb", img, egui::TextureOptions::LINEAR)));
+                            }
+                        }
+                    }
+                    if let Some((_, t)) = &self.thumb_tex {
+                        thumb = Some((t.id(), egui::vec2(f.width as f32, f.height as f32)));
+                    }
+                }
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
@@ -1189,7 +1444,8 @@ impl eframe::App for RtvApp {
                 let painter = ui.painter();
 
                 // --- Video centered, fitted, linear GPU scaling ---
-                if let Some(tex) = &self.tex {
+                let mut video_rect = screen;
+                if self.yuv_frame.is_some() || self.tex.is_some() {
                     let (fw, fh) = fit_inside(
                         self.core.dec.source_size.0,
                         self.core.dec.source_size.1,
@@ -1198,15 +1454,45 @@ impl eframe::App for RtvApp {
                     );
                     let size = egui::vec2(fw as f32, fh as f32);
                     let rect = egui::Rect::from_center_size(screen.center(), size);
-                    painter.image(
-                        tex.id(),
-                        rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
+                    video_rect = rect;
+                    if let Some((f, id)) = &self.yuv_frame {
+                        painter.add(eframe::egui_wgpu::Callback::new_paint_callback(
+                            rect,
+                            crate::gpu_video::VideoCallback { frame: f.clone(), id: *id },
+                        ));
+                    } else if let Some(tex) = &self.tex {
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
                 }
 
                 let font = |sz: f32| egui::FontId::proportional(sz * k);
+
+                // --- Text subtitles: centered at the bottom of the
+                // picture, white with a dark outline; raised above the
+                // bar while the OSD is shown.
+                if let Some(text) = self.core.sub_text() {
+                    let size = (video_rect.height() / 17.0).clamp(14.0, 64.0);
+                    let mut bottom = video_rect.bottom() - video_rect.height() * 0.05;
+                    if osd_vis {
+                        bottom = bottom.min(bar_track.top() - 40.0 * k);
+                    }
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = video_rect.width() * 0.9;
+                    job.halign = egui::Align::Center;
+                    job.append(&text, 0.0, egui::TextFormat::simple(egui::FontId::proportional(size), egui::Color32::WHITE));
+                    let g = painter.layout_job(job);
+                    let pos = egui::pos2(video_rect.center().x, bottom - g.size().y);
+                    let o = (size / 14.0).max(1.0);
+                    for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (-o, -o), (o, o), (-o, o), (o, -o)] {
+                        painter.galley_with_override_text_color(pos + egui::vec2(dx, dy), g.clone(), egui::Color32::BLACK);
+                    }
+                    painter.galley(pos, g, egui::Color32::WHITE);
+                }
 
                 if osd_vis {
                     // --- Gradient scrims (subtle top, stronger bottom) ---
@@ -1243,6 +1529,17 @@ impl eframe::App for RtvApp {
                     let mut filled = bar_track;
                     filled.set_right(bar_track.left() + bar_track.width() * frac as f32);
                     painter.rect_filled(filled, r, ACCENT);
+                    for f in self.core.chapter_marks() {
+                        let x = bar_track.left() + bar_track.width() * f;
+                        painter.rect_filled(
+                            egui::Rect::from_center_size(
+                                egui::pos2(x, bar_track.center().y),
+                                egui::vec2(2.0 * k, bar_track.height() + 2.0),
+                            ),
+                            0.0,
+                            egui::Color32::from_black_alpha(200),
+                        );
+                    }
 
                     // Hover: marker + time tooltip under the cursor.
                     let hover_frac = hover_pos.filter(|p| bar_hit.contains(*p) && !dragging).map(|p| {
@@ -1271,6 +1568,16 @@ impl eframe::App for RtvApp {
                             );
                             painter.rect_filled(tip, 4.0 * k, egui::Color32::from_black_alpha(200));
                             painter.galley(tip.min + pad, galley, egui::Color32::WHITE);
+                            // Preview thumbnail above the time tip.
+                            if let Some((id, sz)) = thumb {
+                                let scale = (k * 1.1).clamp(0.9, 1.8);
+                                let sz = sz * scale;
+                                let x = (hx - sz.x / 2.0)
+                                    .clamp(bar_track.left(), (bar_track.right() - sz.x).max(bar_track.left()));
+                                let r = egui::Rect::from_min_size(egui::pos2(x, tip.top() - sz.y - 6.0 * k), sz);
+                                painter.rect_filled(r.expand(2.0), 4.0, egui::Color32::from_black_alpha(220));
+                                painter.image(id, r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                            }
                         }
                     }
 
@@ -1385,7 +1692,11 @@ impl eframe::App for RtvApp {
                         ("Space / click", "pause / resume"),
                         ("double click / F", "fullscreen"),
                         ("← / →", "seek -5 / +5 s"),
-                        ("PgDn / PgUp", "seek -60 / +60 s"),
+                        ("PgDn / PgUp", "previous / next chapter (±60 s without)"),
+                        ("A / Shift+A", "next / previous audio track"),
+                        ("J / Shift+J", "next / previous subtitles"),
+                        ("Z / X", "subtitle offset -/+ 50 ms"),
+                        ("D", "deinterlace: auto / on / off"),
                         ("↑ / ↓ / wheel", "volume"),
                         ("M", "mute"),
                         ("[ / ]", "slower / faster (0.5x – 2x)"),
@@ -1399,6 +1710,7 @@ impl eframe::App for RtvApp {
                     }
                     if self.playlist.is_some() {
                         rows.push(("N / P", "next / previous file"));
+                        rows.push(("Tab", "show the playlist"));
                     }
                     if self.core.is_live {
                         rows.push(("L / End", "back to the live edge"));
@@ -1415,6 +1727,32 @@ impl eframe::App for RtvApp {
                     for (key, what) in &rows {
                         job.append(&format!("{key:<18}"), 0.0, egui::TextFormat::simple(egui::FontId::monospace(f.size), egui::Color32::from_rgb(0xFF, 0xD0, 0x60)));
                         job.append(&format!("{what}\n"), 0.0, egui::TextFormat::simple(f.clone(), egui::Color32::from_gray(0xE0)));
+                    }
+                    let g = painter.layout_job(job);
+                    let pad = egui::vec2(18.0, 14.0) * k;
+                    let size = g.size() + 2.0 * pad;
+                    let rect = egui::Rect::from_center_size(screen.center(), size);
+                    painter.rect_filled(rect, 10.0 * k, egui::Color32::from_black_alpha(210));
+                    painter.galley(rect.min + pad, g, egui::Color32::WHITE);
+                }
+
+                // --- Playlist page (Tab) ---
+                if self.playlist_visible {
+                    let cur = self.playlist.map(|p| p.0).unwrap_or(0);
+                    let n = self.playlist_names.len();
+                    let f = font(14.0 * k.min(1.4));
+                    let room = (((screen.height() - 80.0 * k) / (f.size * 1.35)) as usize).max(3);
+                    let first = cur.saturating_sub(room / 2).min(n.saturating_sub(room));
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = screen.width() * 0.8;
+                    job.append(&format!("rtv — playlist ({}/{n})\n\n", cur + 1), 0.0, egui::TextFormat::simple(f.clone(), egui::Color32::WHITE));
+                    for (i, name) in self.playlist_names.iter().enumerate().skip(first).take(room) {
+                        let (mark, col) = if i == cur {
+                            ("▶", egui::Color32::from_rgb(0xFF, 0xD0, 0x60))
+                        } else {
+                            (" ", egui::Color32::from_gray(0xE0))
+                        };
+                        job.append(&format!("{mark} {:>3}. {name}\n", i + 1), 0.0, egui::TextFormat::simple(f.clone(), col));
                     }
                     let g = painter.layout_job(job);
                     let pad = egui::vec2(18.0, 14.0) * k;
@@ -1468,6 +1806,11 @@ pub fn run(cfg: Config, next_entry: EntrySource) -> Result<()> {
     // Open the pipeline BEFORE creating the window: the initial size
     // is the video's (capped at 1280x720).
     let title_base = title_for(&cfg);
+    // The decoder starts (and queues seconds of frames) before the
+    // window exists: ask for YUV from the start. If wgpu then isn't
+    // available, `pump` converts the queued YUV frames on the CPU.
+    let gpu_wanted = std::env::var("RTV_GPU_YUV").map_or(true, |v| v != "0");
+    crate::decoder::YUV_OUT.store(gpu_wanted, std::sync::atomic::Ordering::Relaxed);
     let core = PlayerCore::open(&cfg, 640, 360)?;
     let (sw, sh) = core.dec.source_size;
     let (iw, ih) = fit_inside(sw.max(2), sh.max(2), 1280, 720);
@@ -1485,6 +1828,8 @@ pub fn run(cfg: Config, next_entry: EntrySource) -> Result<()> {
         core,
         title_base,
         tex: None,
+        gpu_yuv: false,
+        yuv_frame: None,
         fit_w: 0,
         fit_h: 0,
         last_activity: Instant::now(),
@@ -1500,9 +1845,24 @@ pub fn run(cfg: Config, next_entry: EntrySource) -> Result<()> {
         playlist: cfg.playlist,
         next_entry,
         closing: false,
+        playlist_names: cfg.playlist_names.clone(),
+        playlist_loop: cfg.playlist_loop,
+        playlist_visible: false,
+        thumbs: None,
+        thumb_tex: None,
     };
 
-    eframe::run_native("rtv", options, Box::new(move |_cc| Ok(Box::new(app)))).map_err(|e| {
+    eframe::run_native(
+        "rtv",
+        options,
+        Box::new(move |cc| {
+            let mut app = app;
+            app.gpu_yuv = gpu_wanted && crate::gpu_video::install(cc.wgpu_render_state.as_ref());
+            crate::decoder::YUV_OUT.store(app.gpu_yuv, std::sync::atomic::Ordering::Relaxed);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| {
         anyhow::anyhow!(
             "couldn't start the graphical environment ({e}); is an X11/Wayland server available? \
              (terminal mode always works: run rtv without --gui)"

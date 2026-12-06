@@ -631,12 +631,77 @@ impl AbLoop {
 /// resolved CDN URL changes every time). State dir:
 /// `$RTV_STATE_DIR`, else `$XDG_STATE_HOME/rtv`, `~/.local/state/rtv`,
 /// `%LOCALAPPDATA%\rtv` on Windows.
+/// Volume and speed remembered between sessions (`settings` file in
+/// the state dir, `key=value` lines). `--no-remember` turns it off.
+pub mod settings {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use std::sync::Mutex;
+
+    static ENABLED: AtomicBool = AtomicBool::new(true);
+    /// This process's last values (playlist entries carry them over
+    /// even with --no-remember).
+    static SESSION: Mutex<Option<(i32, f64)>> = Mutex::new(None);
+
+    /// Values set earlier in this process (previous playlist entry).
+    pub fn session() -> Option<(i32, f64)> {
+        *SESSION.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_enabled(on: bool) {
+        ENABLED.store(on, Ordering::Relaxed);
+    }
+
+    fn file() -> Option<std::path::PathBuf> {
+        if !ENABLED.load(Ordering::Relaxed) {
+            return None;
+        }
+        super::resume::state_dir().map(|d| d.join("settings"))
+    }
+
+    #[derive(Default, Debug, PartialEq)]
+    pub struct Saved {
+        pub volume: Option<i32>,
+        pub speed: Option<f64>,
+    }
+
+    pub fn parse(text: &str) -> Saved {
+        let mut s = Saved::default();
+        for l in text.lines() {
+            match l.split_once('=') {
+                Some(("volume", v)) => s.volume = v.trim().parse().ok().filter(|v| (0..=200).contains(v)),
+                Some(("speed", v)) => {
+                    s.speed = v.trim().parse().ok().filter(|v: &f64| (0.5..=2.0).contains(v))
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn load() -> Saved {
+        file().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| parse(&t)).unwrap_or_default()
+    }
+
+    pub fn store(volume: i32, speed: f64) {
+        *SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some((volume, speed));
+        let Some(f) = file() else { return };
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let tmp = f.with_extension("tmp");
+        if std::fs::write(&tmp, format!("volume={volume}\nspeed={speed:.2}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, &f);
+        }
+    }
+}
+
 pub mod resume {
     use std::path::PathBuf;
 
     const MAX_ENTRIES: usize = 200;
 
-    fn state_dir() -> Option<PathBuf> {
+    pub(crate) fn state_dir() -> Option<PathBuf> {
         if let Some(d) = std::env::var_os("RTV_STATE_DIR") {
             return Some(PathBuf::from(d));
         }
@@ -707,6 +772,124 @@ pub mod resume {
     pub fn worth_saving(pos: f64, duration: f64) -> Option<f64> {
         (pos.is_finite() && duration.is_finite() && pos > 10.0 && pos < duration - 10.0).then_some(pos)
     }
+}
+
+// ---------------------------------------------------------------
+// Subtitle track cycle (`j`/`J`), shared by terminal and GUI.
+// ---------------------------------------------------------------
+
+/// One option in the subtitle cycle:
+/// Off → [external --sub] → [external files next to the video] →
+/// embedded 1 → embedded 2 → … → Off.
+enum SubChoice {
+    Off,
+    External(std::path::PathBuf),
+    /// ACTUAL stream_index in the container.
+    Embedded(usize),
+}
+
+pub struct SubCycle {
+    choices: Vec<SubChoice>,
+    idx: usize,
+    media: std::path::PathBuf,
+    tracks: Vec<TrackInfo>,
+}
+
+impl SubCycle {
+    /// Builds the cycle from the config (--sub, --sid/--slang, auto
+    /// external files) and loads the initial choice.
+    pub fn new(cfg: &Config, sub_tracks: &[TrackInfo]) -> (Self, Option<crate::subs::SubTrack>) {
+        use crate::player::SubMode;
+        let mut choices = vec![SubChoice::Off];
+        if let SubMode::File(p) = &cfg.sub_mode {
+            choices.push(SubChoice::External(p.clone()));
+        }
+        let n_auto = cfg.auto_subs.len();
+        for p in &cfg.auto_subs {
+            choices.push(SubChoice::External(p.clone()));
+        }
+        let first_embedded = choices.len();
+        for t in sub_tracks {
+            choices.push(SubChoice::Embedded(t.stream_index));
+        }
+        let idx = match &cfg.sub_mode {
+            SubMode::Off => 0,
+            SubMode::File(_) => 1,
+            SubMode::Embedded => {
+                if sub_tracks.is_empty() {
+                    usize::from(n_auto > 0)
+                } else {
+                    // --sid/--slang pick a specific track; without
+                    // them, the container's first subtitle track.
+                    first_embedded + tracks::select(sub_tracks, cfg.sid, cfg.slang.as_deref()).unwrap_or(0)
+                }
+            }
+        };
+        let me = Self { choices, idx, media: cfg.path.clone(), tracks: sub_tracks.to_vec() };
+        let track = if idx == 0 { None } else { me.load().0 };
+        (me, track)
+    }
+
+    /// Loads the current choice: (track, label for the OSD).
+    fn load(&self) -> (Option<crate::subs::SubTrack>, String) {
+        use crate::subs;
+        match &self.choices[self.idx] {
+            SubChoice::Off => (None, "off".to_string()),
+            SubChoice::External(p) => {
+                let t = subs::load_external_file(p);
+                let label = match &t {
+                    Some(t) => format!("{} (external)", t.label),
+                    None => "couldn't load file".to_string(),
+                };
+                (t, label)
+            }
+            SubChoice::Embedded(sidx) => {
+                let t = subs::load_embedded_track(&self.media, *sidx);
+                let label = self
+                    .tracks
+                    .iter()
+                    .find(|ti| ti.stream_index == *sidx)
+                    .map(|ti| ti.label())
+                    .unwrap_or_else(|| "embedded".to_string());
+                match &t {
+                    Some(_) => (t, label),
+                    None => (None, format!("{label} — error")),
+                }
+            }
+        }
+    }
+
+    /// Moves `dir` choices and loads the new one: (track, OSD text),
+    /// or None when there is nothing to cycle.
+    pub fn cycle(&mut self, dir: i32) -> Option<(Option<crate::subs::SubTrack>, String)> {
+        let n = self.choices.len();
+        if n <= 1 {
+            return None;
+        }
+        self.idx = (self.idx as i64 + i64::from(dir)).rem_euclid(n as i64) as usize;
+        let (t, label) = self.load();
+        Some((t, format!("Subs [{}/{}]: {}", self.idx + 1, n, label)))
+    }
+}
+
+/// Bitmap subtitles (PGS/DVD…): blend the images active at the
+/// frame's time into it, before it is drawn.
+pub fn burn_bitmap_subs(
+    frame: &mut decoder::RgbFrame,
+    track: Option<&crate::subs::SubTrack>,
+    sub_offset: f64,
+    video_size: (u32, u32),
+) {
+    let Some(tr) = track.filter(|t| t.bitmap) else { return };
+    if frame.yuv.is_some() {
+        return; // only RGB frames (the GUI asks for RGB while on)
+    }
+    let imgs = tr.query_images(frame.pts - sub_offset);
+    if imgs.is_empty() {
+        return;
+    }
+    let canvas = if tr.canvas.0 > 0 && tr.canvas.1 > 0 { tr.canvas } else { video_size };
+    crate::subs::blend_images(&mut frame.data, frame.width, frame.height, canvas, &imgs);
 }
 
 #[cfg(test)]

@@ -112,7 +112,10 @@ puede verse mejor en algunos contenidos a cambio de más CPU.
   terminal — mismos relojes, mismo motor de sync, mismo protocolo de
   seek — más un HUD en pantalla con barra de progreso clicable y con
   scrubbing, timestamps al pasar el ratón, pantalla completa y controles
-  que se ocultan solos.
+  que se ocultan solos, marcas de capítulo, miniaturas al pasar el ratón
+  por la barra, subtítulos (texto e imagen) y cambio de pistas de audio y
+  subtítulos. La conversión YUV→RGB se hace en un shader wgpu (la CPU solo
+  escala; `RTV_GPU_YUV=0` vuelve al camino por CPU).
 - **Subtítulos softsub (opt-in)**: por defecto no se muestra ningún
   subtítulo. Con `--sub` (sin valor) se usa la pista de texto embebida del
   contenedor (MKV/MP4), y con `--sub fichero.srt` (o `.ass`) se carga un
@@ -132,6 +135,16 @@ puede verse mejor en algunos contenidos a cambio de más CPU.
   (`s`), `--resume` para seguir donde lo dejaste y listas de
   reproducción (varios ficheros, una carpeta o una playlist de YouTube;
   `n` / `p`).
+- **Colores correctos**: cada frame se convierte con su matriz YUV
+  (BT.601/709/2020; sin etiqueta = por resolución, como ffmpeg/mpv) y su
+  rango (limitado/completo); **HDR10 y HLG** se mapean a SDR (EOTF PQ/HLG,
+  BT.2020→709, compresión suave de altas luces) en vez de verse lavados, y
+  el contenido **entrelazado** se ve sin peine (`--deinterlace`, `d`).
+- **Capítulos** marcados en la barra, `RePág` / `AvPág` para saltar entre
+  ellos; **teclas multimedia** y controles del escritorio (MPRIS en Linux,
+  SMTC en Windows); **entrada por stdin** (`cat vídeo.mkv | rtv -`); lista
+  en bucle/aleatoria y vista de la lista (`Tab`); volumen y velocidad
+  recordados entre sesiones.
 - **HUD discreto**: barra de progreso, tiempo y volumen en 1–2 líneas
   (con `--stats` añade backend, resolución, celda, fps y drops)
   que se adaptan al ancho. Solo se repinta cuando cambia (nada de parpadeo)
@@ -311,6 +324,12 @@ rtv película.mkv --audio-file comentario_del_director.m4a
 | `--chat` | Canales de Twitch en directo (`twitch.tv/<canal>`): muestra el chat en un panel lateral (IRC anónimo de solo lectura; se eliminan los caracteres de control para que el chat nunca pueda inyectar secuencias de escape). `c` lo muestra/oculta |
 | `--speed <0.5..2>` | Velocidad inicial (`[` / `]` la cambian durante la reproducción); el audio se estira en el tiempo sin cambiar de tono |
 | `--resume` | Sigue donde lo dejaste: la posición se guarda al salir (solo VOD; se olvida si el fichero se ve hasta el final). Se guarda en `$XDG_STATE_HOME/rtv/resume` (`~/.local/state/rtv`; Windows `%LOCALAPPDATA%\rtv`; `RTV_STATE_DIR` lo cambia) |
+| `--volume <0..200>` | Volumen inicial (por defecto: el de la última sesión, si no 100) |
+| `--no-remember` | No cargar ni guardar el volumen/velocidad de la última sesión (fichero `settings` junto al de `--resume`) |
+| `--deinterlace <auto\|yes\|no>` | `auto` (por defecto) desentrelaza los frames marcados como entrelazados; `d` lo cambia en marcha |
+| `--loop-playlist` | Vuelve a empezar tras la última entrada (`n` / `p` dan la vuelta) |
+| `--shuffle` | Reproduce las entradas en orden aleatorio |
+| `-` como entrada | Lee el vídeo de stdin (`cat vídeo.mkv \| rtv -`, `yt-dlp -o - URL \| rtv -`); el seek funciona dentro de lo ya recibido |
 | `--verbose` | Deja los logs de FFmpeg en stderr (debugging) y lista los hwaccels compilados |
 
 ### Fichero de configuración
@@ -332,7 +351,8 @@ ytdl-format = "bv*[height<=?720]+ba/b"
 
 Claves aceptadas: `backend`, `scale`, `loop-video`, `stats`, `no-audio`,
 `audio-backend`, `hwdec`, `alang`, `slang`, `ytdl`, `ytdl-format`,
-`chat`, `speed`, `resume`, `verbose` (y `gui` en builds con GUI). Las claves desconocidas y
+`chat`, `speed`, `resume`, `volume`, `no-remember`, `deinterlace`,
+`loop-playlist`, `shuffle`, `verbose` (y `gui` en builds con GUI). Las claves desconocidas y
 los valores incorrectos se avisan como warnings; nunca impiden reproducir.
 
 ### Comparativa de backends (calidad / velocidad)
@@ -439,6 +459,10 @@ H.264 en la misma máquina vaya por GPU.
 | `z` / `x` | Desfase de los subtítulos −/+ 50 ms |
 | `s` | Guarda el frame en pantalla como PNG, a la resolución nativa del vídeo (`rtv-<nombre>-<tiempo>.png` en la carpeta actual o en `$RTV_SCREENSHOT_DIR`) |
 | `n` / `p` | Entrada siguiente / anterior de la lista |
+| `Tab` | Muestra / oculta la lista |
+| `RePág` / `AvPág` | Capítulo siguiente / anterior (±60 s si no hay capítulos) |
+| `d` | Desentrelazado: auto → sí → no |
+| ⏯ Teclas multimedia | Play/pausa, siguiente/anterior, stop, seek (MPRIS / SMTC; `RTV_NO_MEDIA_KEYS=1` las desactiva) |
 | `l` / `Fin` | Directo: vuelve al borde del directo |
 | `v` / `V` | Directo: baja / sube la calidad (el DVR cambia de variante en el siguiente fragmento; también baja sola si los fragmentos llegan más lentos que el tiempo real — `RTV_ABR=0` lo desactiva) |
 | `c` | Muestra / oculta el panel del chat de Twitch (con `--chat`) |
@@ -594,6 +618,11 @@ rtv/
 │   ├── stretch.rs           # time-stretch WSOLA del audio (velocidad)
 │   ├── snapshot.rs          # capturas PNG a resolución nativa
 │   ├── rotation.rs          # rotación por matriz de display
+│   ├── color.rs             # matriz/rango YUV, tone mapping HDR, desentrelazado
+│   ├── stdin_spool.rs       # `rtv -`: stdin volcado a un servidor local con Range
+│   ├── mediakeys.rs         # teclas multimedia: MPRIS (Linux) / SMTC (Windows)
+│   ├── thumbs.rs            # miniaturas de la barra en la GUI
+│   ├── gpu_video.rs         # shader wgpu YUV→RGB de la GUI
 │   └── info.rs              # informe --info
 └── tests/
     ├── integration_sync.py       # sync A/V + seeks, en pty real
@@ -605,6 +634,11 @@ rtv/
     ├── integration_tracks.py     # cambio de pista audio/subs en runtime + CLI
     ├── integration_live_hls.py   # directo HLS contra un origen local falso: anuncio, fragmento lento, corte del origen, seek ←, catch-up a 1.05×
     ├── integration_playback.py   # velocidad, paso de frame, bucle A-B, captura, lista, --resume
+    ├── integration_features.py   # capítulos, volumen/velocidad recordados, lista en bucle + vista
+    ├── integration_color.py      # matriz/rango YUV, tone mapping HDR10, desentrelazado (capturas vs ffmpeg)
+    ├── integration_pgs.py        # subtítulos PGS (.sup) reales en un MKV
+    ├── integration_stdin.py      # `rtv -` desde un pipe, seeks
+    ├── integration_mediakeys.py  # MPRIS en un bus de sesión privado
     └── stress_exit_hang.py       # salida limpia bajo decode saturado (HEVC)
 ```
 
@@ -675,11 +709,14 @@ Hecho:
       imagen, autodetección de subtítulos externos, desfase de
       audio/subtítulos
 - [x] Catch-up del directo a 1.05× en vez de saltar
+- [x] Colorimetría (matriz/rango), tone mapping HDR, desentrelazado
+- [x] Capítulos, teclas multimedia (MPRIS/SMTC), entrada por stdin, lista
+      en bucle/aleatoria/vista, volumen y velocidad recordados
+- [x] GUI: YUV→RGB en la GPU, subtítulos, cambio de pistas, miniaturas
 
 Siguiente:
 
-- [ ] GUI: escalado/YUV→RGB en la GPU
-- [ ] GUI: subtítulos (texto e imagen)
+- [ ] Chat de otras plataformas (YouTube, Kick)
 
 ## Licencia
 

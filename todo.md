@@ -1387,7 +1387,19 @@ And windows additionally fails to download ffmpeg [BtbN latest → 404]".
       termux x2). linux-x86_64 got through apt in minutes.
       sandbox-build green too.
 
-## Research notes: upgrading the FFmpeg version (notes only, not implemented)
+## Research notes: upgrading the FFmpeg version (DONE 2026-12-06 — kept for history)
+
+    UPDATE: implemented on the `ffmpeg-8.1` branch and merged into main
+    (CI 7/7 green): ffmpeg-the-third 6.0 + FFmpeg 8.1.4 everywhere
+    (build.yml FF_SRC_VERSION/FF_WIN_TAG/FF_WIN_ASSET, build-termux.sh
+    FF_VERSION). Only subs.rs changed (subtitle::Rect → rect.kind() +
+    text()/ass()). FFmpeg 8 verifies TLS by default and needs nasm; the
+    Linux job builds dav1d 1.5.1 (Ubuntu 22.04 ships 0.9.2). The notes
+    below describe the situation BEFORE the migration (crate 5.0 +
+    FFmpeg 7.1.5) and are no longer current. Likewise the Termux section
+    above ("builds FFmpeg 7.1.5", "ffmpeg-the-third 5.0") is historical:
+    build-termux.sh now builds 8.1.4.
+
 
     Current situation: Cargo.toml pins ffmpeg-the-third = "5.0"
     (resolved to 5.0.0+ffmpeg-8.1 in Cargo.lock) and CI/the guides
@@ -1441,3 +1453,24 @@ And windows additionally fails to download ffmpeg [BtbN latest → 404]".
       * The 6.0 crate is ~2 weeks old: let it settle or pin =6.0.0.
       * Requires a full CI pass (linux/windows/macos/termux + GUI) and
         the sync test bench before touching the release.
+
+## Task (2026-12-06): improvement review — everything except chat on other platforms
+
+    [x] Colors: per-frame YUV matrix + range in sws (color.rs), untagged
+        = BT.709 at ≥720p else BT.601. Old binary: 4 checks off in
+        tests/integration_color.py; now all match ffmpeg within 4/255.
+    [x] HDR10/HLG tone mapping (RGB48 → EOTF LUT → BT.2020→709 →
+        roll-off → sRGB): reference white lands at ≈231 instead of 148.
+    [x] Deinterlace (own field view; CI FFmpeg has no avfilter):
+        --deinterlace auto|yes|no, `d` key. Comb metric in the test.
+    [x] Chapters: bar marks (terminal ▌/│, GUI ticks), PgUp/PgDn, §i/n.
+    [x] Media keys: souvlaki (zbus) MPRIS / SMTC; test on a private bus.
+    [x] stdin (`rtv -`): spool + local Range HTTP server.
+    [x] Playlists: --loop-playlist, --shuffle, Tab list view.
+    [x] Volume/speed remembered (state_dir/settings, --no-remember).
+    [x] GUI parity: text + bitmap subs, sub offset, audio track cycling,
+        bar-hover thumbnails (thumbs.rs), YUV→RGB on the GPU
+        (gpu_video.rs; Xvfb/lavapipe: center pixel (30,190,60) vs CPU
+        (27,189,58) for 0x20C040 = (32,192,64)).
+    [x] Real PGS test (hand-written .sup muxed into MKV).
+    [x] CI: new "Feature tests" step in the linux job.

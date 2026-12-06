@@ -16,7 +16,6 @@
 
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver};
-use ffmpeg::format::Pixel;
 use ffmpeg::media::Type;
 use ffmpeg::software::scaling::{context::Context as SwsCtx, flag::Flags};
 use ffmpeg::util::frame::video::Video as VideoFrame;
@@ -96,14 +95,35 @@ fn capture(media: &Path, pts: f64, live: bool) -> Result<crate::decoder::RgbFram
         let _ = dec.send_eof();
         take(&mut dec, &mut best);
     }
-    let src = best.ok_or_else(|| anyhow!("no frame decoded at {pts:.3}s"))?;
-    let (w, h) = (src.width(), src.height());
-    let mut sws = SwsCtx::get(src.format(), w, h, Pixel::RGB24, w, h, Flags::BICUBIC)?;
-    let mut rgb = VideoFrame::empty();
-    sws.run(&src, &mut rgb)?;
-    let mut out = crate::decoder::build_rgb_frame(&rgb, pts, 0);
+    let decoded = best.ok_or_else(|| anyhow!("no frame decoded at {pts:.3}s"))?;
+    // Full native size (a field is stretched back to the frame height).
+    let mut out = convert(&decoded, decoded.width(), decoded.height(), pts, Flags::BICUBIC)?;
     crate::rotation::rotate_frame(&mut out, transform);
     Ok(out)
+}
+
+/// Decoded frame → RGB24 at `w`×`h` with the same colorimetry as
+/// playback (matrix, range, HDR tone mapping, deinterlace — see
+/// color.rs). Shared with the GUI's bar thumbnails.
+pub(crate) fn convert(decoded: &VideoFrame, w: u32, h: u32, pts: f64, flags: Flags) -> Result<crate::decoder::RgbFrame> {
+    let mode = crate::color::Deinterlace::from_u8(
+        crate::decoder::DEINTERLACE.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let field = if crate::color::wants_deinterlace(mode, decoded) {
+        crate::color::field_view(decoded)
+    } else {
+        None
+    };
+    let src = field.as_ref().unwrap_or(decoded);
+    let ci = crate::color::info(decoded);
+    let mut sws = SwsCtx::get(src.format(), src.width(), src.height(), crate::color::out_format(&ci), w, h, flags)?;
+    crate::color::configure(&mut sws, &ci);
+    let mut rgb = VideoFrame::empty();
+    sws.run(src, &mut rgb)?;
+    Ok(match ci.hdr {
+        Some(hdr) => crate::decoder::RgbFrame { width: w, height: h, pts, serial: 0, data: crate::color::tonemap_rgb48(&rgb, hdr), yuv: None },
+        None => crate::decoder::build_rgb_frame(&rgb, pts, 0),
+    })
 }
 
 fn out_path(name: &str, pts: f64) -> PathBuf {
@@ -127,6 +147,9 @@ fn out_path(name: &str, pts: f64) -> PathBuf {
 
 /// File-name base for a media argument: the file stem, or "stream".
 pub fn name_for(arg: &str) -> String {
+    if crate::stdin_spool::is_stdin(arg) {
+        return "stdin".to_string();
+    }
     if crate::source::is_url(arg) {
         return "stream".to_string();
     }

@@ -53,6 +53,13 @@ pub enum Cmd {
     /// Absolute seek landing on the keyframe <= target (A-B loop
     /// wrap, resume). Never produced by a key.
     SeekAbs(f64),
+    /// Deinterlace mode: auto → on → off (`d`).
+    CycleDeinterlace,
+    /// Next (+1) / previous (-1) chapter (PgUp / PgDn); ±60 s when
+    /// the file has no chapters.
+    Chapter(i32),
+    /// Show/hide the playlist page (`Tab`).
+    TogglePlaylist,
     None,
 }
 
@@ -103,6 +110,10 @@ pub fn poll_command() -> std::io::Result<Vec<Cmd>> {
                     (KeyCode::Char('-'), _) => Cmd::AudioOffset(-50),
                     (KeyCode::Char('x'), _) => Cmd::SubOffset(50),
                     (KeyCode::Char('z'), _) => Cmd::SubOffset(-50),
+                    (KeyCode::Char('d'), _) => Cmd::CycleDeinterlace,
+                    (KeyCode::PageUp, _) => Cmd::Chapter(1),
+                    (KeyCode::PageDown, _) => Cmd::Chapter(-1),
+                    (KeyCode::Tab, _) => Cmd::TogglePlaylist,
                     (KeyCode::Char('n'), _) | (KeyCode::Char('>'), _) => Cmd::Playlist(1),
                     (KeyCode::Char('p'), _) | (KeyCode::Char('<'), _) => Cmd::Playlist(-1),
                     _ => Cmd::None,

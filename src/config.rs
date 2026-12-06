@@ -39,6 +39,11 @@ const KEYS: &[(&str, bool)] = &[
     ("chat", false),
     ("speed", true),
     ("resume", false),
+    ("volume", true),
+    ("no-remember", false),
+    ("deinterlace", true),
+    ("loop-playlist", false),
+    ("shuffle", false),
     ("verbose", false),
     #[cfg(feature = "gui")]
     ("gui", false),

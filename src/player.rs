@@ -37,7 +37,7 @@ use crate::playback::{self, fmt_time, wall_now_f64, Pipeline};
 use crate::renderer::{self, Renderer};
 use crate::subs;
 use crate::terminfo::{self, CellPx};
-use crate::tracks::{self, TrackInfo};
+
 
 /// Subtitle mode (CLI semantics):
 ///   * `Off`      — no `--sub`: subtitles are NOT shown.
@@ -86,6 +86,12 @@ pub struct Config {
     pub playlist: Option<(usize, usize)>,
     /// Base name for screenshots (file stem or "stream").
     pub media_name: String,
+    /// Initial volume (0..=200; remembered between sessions).
+    pub volume: i32,
+    /// Display names of every playlist entry (the `Tab` page).
+    pub playlist_names: Vec<String>,
+    /// `--loop-playlist`: n/p and the end of the list wrap around.
+    pub playlist_loop: bool,
 }
 
 /// How a `run` ended (the playlist loop in main.rs moves on from it).
@@ -99,47 +105,6 @@ pub enum Outcome {
     Next,
     /// `p` / `<`: previous playlist entry.
     Prev,
-}
-
-/// One option in the subtitle cycle (`j`/`J` key):
-/// Off → [external if any] → embedded 1 → embedded 2 → … → Off.
-enum SubChoice {
-    Off,
-    External(PathBuf),
-    /// ACTUAL stream_index in the container.
-    Embedded(usize),
-}
-
-/// Loads the chosen subtitle option. Returns (track, label for the
-/// OSD).
-fn load_sub_choice(
-    media: &std::path::Path,
-    choice: &SubChoice,
-    sub_tracks: &[TrackInfo],
-) -> (Option<subs::SubTrack>, String) {
-    match choice {
-        SubChoice::Off => (None, "off".to_string()),
-        SubChoice::External(p) => {
-            let t = subs::load_external_file(p);
-            let label = match &t {
-                Some(t) => format!("{} (external)", t.label),
-                None => "couldn't load file".to_string(),
-            };
-            (t, label)
-        }
-        SubChoice::Embedded(sidx) => {
-            let t = subs::load_embedded_track(media, *sidx);
-            let label = sub_tracks
-                .iter()
-                .find(|ti| ti.stream_index == *sidx)
-                .map(|ti| ti.label())
-                .unwrap_or_else(|| "embedded".to_string());
-            match &t {
-                Some(_) => (t, label),
-                None => (None, format!("{label} — error")),
-            }
-        }
-    }
 }
 
 struct TerminalGuard {
@@ -272,8 +237,14 @@ pub fn run(cfg: Config) -> Result<Outcome> {
         .as_deref()
         .and_then(renderer::Backend::from_str)
         .is_some();
+    // The terminal probes (graphics query, cell size) read stdin for up
+    // to ~200 ms and swallow whatever the user types meanwhile: they run
+    // ONCE per process and later playlist entries reuse the answers (a
+    // `q` pressed right at an entry change was being eaten).
+    static GRAPHICS: std::sync::OnceLock<terminfo::GraphicsCaps> = std::sync::OnceLock::new();
+    static CELL_PX: std::sync::OnceLock<CellPx> = std::sync::OnceLock::new();
     let backend = if backend == renderer::Backend::HalfBlocks && !forced_valid {
-        let caps = terminfo::query_graphics();
+        let caps = *GRAPHICS.get_or_init(terminfo::query_graphics);
         if caps.kitty {
             renderer::Backend::Kitty
         } else if caps.sixel {
@@ -285,7 +256,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
         backend
     };
 
-    let cell_px = terminfo::probe_cell_px(term_cols, rows);
+    let cell_px = *CELL_PX.get_or_init(|| terminfo::probe_cell_px(term_cols, rows));
 
     // --- Container track inventory (audio + text subs) ---
     // With dual input (--audio) the AUDIO tracks live in the audio
@@ -301,40 +272,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
     // is (sub_choices, sub_choice_idx); cycling reloads the chosen
     // track (events load in ms–s on their own thread, without
     // touching video/audio/clocks).
-    let mut sub_choices: Vec<SubChoice> = vec![SubChoice::Off];
-    if let SubMode::File(p) = &cfg.sub_mode {
-        sub_choices.push(SubChoice::External(p.clone()));
-    }
-    // External files found next to the video (movie.srt, movie.en.ass)
-    // join the cycle; `--sub` alone picks the first one when the
-    // container has no subtitle track of its own.
-    let n_auto = cfg.auto_subs.len();
-    for p in &cfg.auto_subs {
-        sub_choices.push(SubChoice::External(p.clone()));
-    }
-    let first_embedded = sub_choices.len();
-    for t in &sub_tracks {
-        sub_choices.push(SubChoice::Embedded(t.stream_index));
-    }
-    let mut sub_choice_idx: usize = match &cfg.sub_mode {
-        SubMode::Off => 0,
-        SubMode::File(_) => 1,
-        SubMode::Embedded => {
-            if sub_tracks.is_empty() {
-                usize::from(n_auto > 0)
-            } else {
-                // --sid/--slang pick a specific track; without them,
-                // the container's first text track.
-                let pos = tracks::select(&sub_tracks, cfg.sid, cfg.slang.as_deref()).unwrap_or(0);
-                first_embedded + pos
-            }
-        }
-    };
-    let mut sub_track: Option<subs::SubTrack> = if sub_choice_idx == 0 {
-        None
-    } else {
-        load_sub_choice(&cfg.path, &sub_choices[sub_choice_idx], &sub_tracks).0
-    };
+    let (mut sub_cycle, mut sub_track) = playback::SubCycle::new(&cfg, &sub_tracks);
     let sub_rows_for = |rows: u16, has: bool| -> u16 {
         if has && rows >= 8 {
             2
@@ -382,7 +320,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
         .unwrap_or(0);
 
     // Initial volume (Pipeline::open already set it to 100).
-    let mut volume: i32 = 100;
+    let mut volume: i32 = cfg.volume.clamp(0, 200);
 
     // Playback controls: the speed the user picked and the one in
     // effect (they differ while the live catch-up plays at 1.05x),
@@ -395,6 +333,14 @@ pub fn run(cfg: Config) -> Result<Outcome> {
         applied_speed = user_speed;
     }
     let mut ab = playback::AbLoop::default();
+    // Chapter starts as bar fractions (VOD), for the HUD marks.
+    let chapter_marks: Vec<f64> = if dec.duration.is_finite() && dec.duration > 0.0 {
+        dec.chapters.iter().map(|c| c.start / dec.duration).filter(|f| *f > 0.0 && *f < 1.0).collect()
+    } else {
+        Vec::new()
+    };
+    // The help page doubles as the playlist page (`Tab`).
+    let mut overlay_playlist = false;
     let mut audio_offset_ms: i32 = 0;
     let mut sub_offset_ms: i32 = 0;
     // Frame-stepped while paused: on resume the audio must be
@@ -402,6 +348,10 @@ pub fn run(cfg: Config) -> Result<Outcome> {
     let mut step_realign = false;
     let mut snapshot_rx: Option<crossbeam_channel::Receiver<Result<PathBuf, String>>> = None;
     let mut outcome = Outcome::Ended;
+    crate::mediakeys::with(|k| {
+        let title = crate::source::display_name(&cfg.path.to_string_lossy());
+        k.set_media(&title, if is_live { f64::NAN } else { dec.duration })
+    });
 
     // Transient HUD OSD (feedback on track cycling and startup):
     // text + creation instant; shown ~2.5 s on HUD line 1 and expires
@@ -566,7 +516,17 @@ pub fn run(cfg: Config) -> Result<Outcome> {
     // terminal.)
     let mut sync_log: Option<std::io::BufWriter<std::fs::File>> =
         std::env::var("RTV_SYNC_LOG").ok().and_then(|p| {
-            std::fs::File::create(p).ok().map(std::io::BufWriter::new)
+            // Truncated once per process; later playlist entries append.
+            static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let append = OPENED.swap(true, Ordering::Relaxed);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(append)
+                .truncate(!append)
+                .open(p)
+                .ok()
+                .map(std::io::BufWriter::new)
         });
 
     // NOTE: we do NOT call `master.set(0.0)` here. Clocks are born at
@@ -597,6 +557,26 @@ pub fn run(cfg: Config) -> Result<Outcome> {
 
         // 1) Input.
         let mut cmds = input::poll_command().unwrap_or_default();
+        // Desktop media keys (MPRIS / SMTC) → the same commands.
+        for m in crate::mediakeys::with(|k| k.poll()).unwrap_or_default() {
+            use crate::mediakeys::MediaCmd;
+            cmds.push(match m {
+                MediaCmd::Toggle => Cmd::TogglePause,
+                MediaCmd::Play if master.is_paused() => Cmd::TogglePause,
+                MediaCmd::Pause if !master.is_paused() => Cmd::TogglePause,
+                MediaCmd::Play | MediaCmd::Pause => continue,
+                MediaCmd::Next => Cmd::Playlist(1),
+                MediaCmd::Prev => Cmd::Playlist(-1),
+                MediaCmd::Stop => Cmd::Quit,
+                MediaCmd::SeekBy(d) => Cmd::SeekRel(d),
+                MediaCmd::SetPosition(p) if !is_live => Cmd::SeekAbs(p),
+                MediaCmd::SetPosition(_) => continue,
+            });
+        }
+        crate::mediakeys::with(|k| {
+            let pos = if is_live { 0.0 } else { last_shown_pts };
+            k.update(!master.is_paused(), pos, Instant::now())
+        });
         if !startup_cmds.is_empty() {
             cmds.splice(0..0, startup_cmds.drain(..));
         }
@@ -643,8 +623,38 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                 chat_last_paint = Instant::now();
             }
         }
+        // `Tab` (playlist page) shares the help overlay: open it in
+        // playlist mode, switch modes while open, or close it.
+        for c in cmds.iter_mut() {
+            match c {
+                Cmd::TogglePlaylist => {
+                    if cfg.playlist.is_none() {
+                        osd = Some(("Playlist: single file".to_string(), Instant::now()));
+                        *c = Cmd::None;
+                    } else if help_visible && !overlay_playlist {
+                        overlay_playlist = true;
+                        help_dirty = true;
+                        *c = Cmd::None;
+                    } else {
+                        if !help_visible {
+                            overlay_playlist = true;
+                        }
+                        *c = Cmd::ToggleHelp;
+                    }
+                }
+                Cmd::ToggleHelp if help_visible && overlay_playlist => {
+                    overlay_playlist = false;
+                    help_dirty = true;
+                    *c = Cmd::None;
+                }
+                _ => {}
+            }
+        }
         if cmds.iter().any(|c| matches!(c, Cmd::ToggleHelp)) {
             help_visible = !help_visible;
+            if !help_visible {
+                overlay_playlist = false;
+            }
             renderer_.suppressed = help_visible;
             HELP_VISIBLE.store(help_visible, Ordering::Relaxed);
             if help_visible {
@@ -664,7 +674,11 @@ pub fn run(cfg: Config) -> Result<Outcome> {
         if help_visible && help_dirty {
             let mut sol = so.lock();
             let _ = renderer_.clear_screen(&mut sol);
-            draw_help(&mut sol, cols, rows, is_live, chat.is_some(), cfg.playlist.is_some());
+            if overlay_playlist {
+                draw_playlist(&mut sol, cols, rows, &cfg.playlist_names, cfg.playlist.map(|p| p.0));
+            } else {
+                draw_help(&mut sol, cols, rows, is_live, chat.is_some(), cfg.playlist.is_some());
+            }
             let _ = sol.flush();
             drop(sol);
             help_dirty = false;
@@ -683,6 +697,27 @@ pub fn run(cfg: Config) -> Result<Outcome> {
             let cmd = match cmd {
                 Cmd::GoLive if is_live => Cmd::SeekRel(f64::INFINITY),
                 Cmd::GoLive => continue,
+                // Chapters (VOD with chapters), else ±60 s.
+                Cmd::Chapter(d) if !is_live && !dec.chapters.is_empty() => {
+                    let now = if master.now().is_finite() { master.now() } else { last_shown_pts };
+                    match decoder::chapter_step(&dec.chapters, now, d) {
+                        Some((i, t)) => {
+                            let title = &dec.chapters[i].title;
+                            let sep = if title.is_empty() { "" } else { ": " };
+                            osd = Some((
+                                format!("Chapter {}/{}{sep}{title}", i + 1, dec.chapters.len()),
+                                Instant::now(),
+                            ));
+                            Cmd::SeekAbs(t)
+                        }
+                        None => {
+                            let edge = if d > 0 { "last" } else { "first" };
+                            osd = Some((format!("Chapter: already at the {edge} one"), Instant::now()));
+                            continue;
+                        }
+                    }
+                }
+                Cmd::Chapter(d) => Cmd::SeekRel(60.0 * f64::from(d)),
                 c => c,
             };
             match cmd {
@@ -899,59 +934,52 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                 }
                 Cmd::CycleSubs(dir) => {
                     // Cycle: Off → [external --sub] → embedded → Off.
-                    let n = sub_choices.len();
-                    if n <= 1 {
-                        osd = Some(("Subs: no tracks".to_string(), Instant::now()));
-                    } else {
-                        sub_choice_idx =
-                            (sub_choice_idx as i64 + dir as i64).rem_euclid(n as i64) as usize;
-                        let (t, label) =
-                            load_sub_choice(&cfg.path, &sub_choices[sub_choice_idx], &sub_tracks);
-                        sub_track = t;
-                        sub_cache = None;
-                        osd = Some((
-                            format!("Subs [{}/{}]: {}", sub_choice_idx + 1, n, label),
-                            Instant::now(),
-                        ));
-                        // Does the layout change? (the 2 reserved rows
-                        // appear/disappear) → recompute dims and redraw
-                        // the last frame right away (like a resize).
-                        let new_sub_rows = sub_rows_for(rows, has_text_subs(&sub_track));
-                        if new_sub_rows != sub_rows {
-                            sub_rows = new_sub_rows;
-                            let (nw, nh, _, _) = compute_layout(
-                                backend,
-                                dec.source_size,
-                                cols,
-                                rows,
-                                cell_px,
-                                cfg.scale,
-                                hud_lines + sub_rows,
-                            );
-                            dst_w = nw;
-                            dst_h = nh;
-                            dec.resize(dst_w, dst_h);
-                            hud_cache = None;
-                            chat_drawn = None;
-                            renderer_.reset_layout_cache();
-                            force_full_redraw = true;
-                            if let Some(f) = last_frame.as_mut() {
-                                rescale_frame_nearest(f, dst_w, dst_h);
-                                let vid_rows =
-                                    rows.saturating_sub(hud_lines + sub_rows).max(1);
-                                let (ox, oy) = offsets_for_frame(
-                                    backend, cell_px, f.width, f.height, cols, vid_rows,
+                    match sub_cycle.cycle(dir) {
+                        None => osd = Some(("Subs: no tracks".to_string(), Instant::now())),
+                        Some((t, msg)) => {
+                            sub_track = t;
+                            sub_cache = None;
+                            osd = Some((msg, Instant::now()));
+                            // Does the layout change? (the 2 reserved rows
+                            // appear/disappear) → recompute dims and redraw
+                            // the last frame right away (like a resize).
+                            let new_sub_rows = sub_rows_for(rows, has_text_subs(&sub_track));
+                            if new_sub_rows != sub_rows {
+                                sub_rows = new_sub_rows;
+                                let (nw, nh, _, _) = compute_layout(
+                                    backend,
+                                    dec.source_size,
+                                    cols,
+                                    rows,
+                                    cell_px,
+                                    cfg.scale,
+                                    hud_lines + sub_rows,
                                 );
-                                let mut sol = so.lock();
-                                // No manual 2J: reset_layout_cache
-                                // already forces the clear INSIDE the
-                                // renderer's synchronized batch
-                                // (?2026); the manual clear outside
-                                // the batch was the visible flicker
-                                // when pressing `j`.
-                                let _ = renderer_.draw(&mut sol, f, cols, vid_rows, ox, oy);
-                                let _ = sol.flush();
-                                force_full_redraw = false;
+                                dst_w = nw;
+                                dst_h = nh;
+                                dec.resize(dst_w, dst_h);
+                                hud_cache = None;
+                                chat_drawn = None;
+                                renderer_.reset_layout_cache();
+                                force_full_redraw = true;
+                                if let Some(f) = last_frame.as_mut() {
+                                    rescale_frame_nearest(f, dst_w, dst_h);
+                                    let vid_rows =
+                                        rows.saturating_sub(hud_lines + sub_rows).max(1);
+                                    let (ox, oy) = offsets_for_frame(
+                                        backend, cell_px, f.width, f.height, cols, vid_rows,
+                                    );
+                                    let mut sol = so.lock();
+                                    // No manual 2J: reset_layout_cache
+                                    // already forces the clear INSIDE the
+                                    // renderer's synchronized batch
+                                    // (?2026); the manual clear outside
+                                    // the batch was the visible flicker
+                                    // when pressing `j`.
+                                    let _ = renderer_.draw(&mut sol, f, cols, vid_rows, ox, oy);
+                                    let _ = sol.flush();
+                                    force_full_redraw = false;
+                                }
                             }
                         }
                     }
@@ -1091,7 +1119,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                     osd = Some((format!("Subtitle offset: {sub_offset_ms:+} ms"), Instant::now()));
                 }
                 Cmd::Playlist(d) => match cfg.playlist {
-                    Some((i, n)) if (d > 0 && i + 1 < n) || (d < 0 && i > 0) => {
+                    Some((i, n)) if cfg.playlist_loop || (d > 0 && i + 1 < n) || (d < 0 && i > 0) => {
                         outcome = if d > 0 { Outcome::Next } else { Outcome::Prev };
                         break 'main;
                     }
@@ -1101,7 +1129,12 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                     }
                     None => osd = Some(("Playlist: single file".to_string(), Instant::now())),
                 },
-                Cmd::None | Cmd::GoLive => {}
+                Cmd::CycleDeinterlace => {
+                    let m = crate::color::Deinterlace::from_u8(decoder::DEINTERLACE.load(Ordering::Relaxed)).next();
+                    decoder::DEINTERLACE.store(m.as_u8(), Ordering::Relaxed);
+                    osd = Some((format!("Deinterlace: {}", m.label()), Instant::now()));
+                }
+                Cmd::None | Cmd::GoLive | Cmd::Chapter(_) | Cmd::TogglePlaylist => {}
             }
         }
 
@@ -1131,6 +1164,11 @@ pub fn run(cfg: Config) -> Result<Outcome> {
             }
             if let Some((i, n)) = cfg.playlist {
                 e.push_str(&format!(" [{}/{n}]", i + 1));
+            }
+            if !is_live && dec.chapters.len() > 1 {
+                if let Some(c) = decoder::chapter_at(&dec.chapters, last_shown_pts) {
+                    e.push_str(&format!(" §{}/{}", c + 1, dec.chapters.len()));
+                }
             }
             e
         };
@@ -1232,7 +1270,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                             // the stepped frame's time.
                             master.retarget(frame.pts);
                         }
-                        burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
+                        playback::burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
                         let vid_rows = rows.saturating_sub(hud_lines + sub_rows).max(1);
                         let (ox, oy) = offsets_for_frame(
                             backend, cell_px, frame.width, frame.height, cols, vid_rows,
@@ -1320,6 +1358,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                 true,
                 osd.as_ref().map(|(s, _)| s.as_str()),
                 &hud_extra,
+                &chapter_marks,
                 &mut hud_cache,
             );
             continue;
@@ -1413,7 +1452,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                 }
                 pending_audio_landing = false;
             }
-            burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
+            playback::burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
             {
                 let vid_rows = rows.saturating_sub(hud_lines + sub_rows).max(1);
                 let (ox, oy) =
@@ -1505,6 +1544,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
                 false,
                 osd.as_ref().map(|(s, _)| s.as_str()),
                 &hud_extra,
+                &chapter_marks,
                 &mut hud_cache,
             );
             last_frame = Some(frame);
@@ -1660,7 +1700,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
             }
         }
 
-        burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
+        playback::burn_bitmap_subs(&mut frame, sub_track.as_ref(), sub_t_off, dec.source_size);
 
         // 6) Draw the frame + HUD. The layout (centering offsets) is
         //    recomputed PER FRAME from the frame's REAL dims: during a
@@ -1771,6 +1811,7 @@ pub fn run(cfg: Config) -> Result<Outcome> {
             false,
             osd.as_ref().map(|(s, _)| s.as_str()),
             &hud_extra,
+            &chapter_marks,
             &mut hud_cache,
         );
         last_frame = Some(frame);
@@ -1815,26 +1856,9 @@ pub fn run(cfg: Config) -> Result<Outcome> {
         };
         playback::resume::store(key, pos);
     }
+    playback::settings::store(volume, user_speed);
     let _ = dec;
     Ok(outcome)
-}
-
-/// Bitmap subtitles (PGS/DVD…): blend the images active at `t` into
-/// the frame about to be drawn (it stays burned into `last_frame`, so
-/// redraws after a resize keep it).
-fn burn_bitmap_subs(
-    frame: &mut decoder::RgbFrame,
-    track: Option<&subs::SubTrack>,
-    sub_offset: f64,
-    video_size: (u32, u32),
-) {
-    let Some(tr) = track.filter(|t| t.bitmap) else { return };
-    let imgs = tr.query_images(frame.pts - sub_offset);
-    if imgs.is_empty() {
-        return;
-    }
-    let canvas = if tr.canvas.0 > 0 && tr.canvas.1 > 0 { tr.canvas } else { video_size };
-    subs::blend_images(&mut frame.data, frame.width, frame.height, canvas, &imgs);
 }
 
 // (wall_now_f64 and fmt_time live in crate::playback — shared with
@@ -1861,12 +1885,15 @@ fn draw_help(out: &mut impl Write, cols: u16, rows: u16, is_live: bool, has_chat
         ("- / +", "audio offset -/+ 50 ms"),
         ("z / x", "subtitle offset -/+ 50 ms"),
         ("s", "save the frame as PNG"),
+        ("d", "deinterlace: auto / on / off"),
+        ("PgUp / PgDn", "next / previous chapter (±60 s without chapters)"),
     ];
     if !is_live {
         lines.push(("b", "A-B loop: set A, set B, clear"));
     }
     if has_playlist {
         lines.push(("n / p", "next / previous file"));
+        lines.push(("Tab", "show the playlist"));
     }
     if is_live {
         lines.push(("l / End", "back to the live edge"));
@@ -1890,6 +1917,25 @@ fn draw_help(out: &mut impl Write, cols: u16, rows: u16, is_live: bool, has_chat
     s.push_str(&format!("\x1b[{y0};{x0}H\x1b[1mrtv — keys\x1b[0m"));
     for (i, l) in body.iter().enumerate() {
         s.push_str(&format!("\x1b[{};{x0}H{l}", y0 + 2 + i));
+    }
+    s.push_str("\x1b[?2026l");
+    let _ = out.write_all(s.as_bytes());
+}
+
+/// The playlist page (`Tab`): entries around the current one.
+fn draw_playlist(out: &mut impl Write, cols: u16, rows: u16, names: &[String], cur: Option<usize>) {
+    let room = (rows as usize).saturating_sub(4).max(1);
+    let cur_i = cur.unwrap_or(0);
+    let first = cur_i.saturating_sub(room / 2).min(names.len().saturating_sub(room));
+    let width = (cols as usize).saturating_sub(4).max(10);
+    let mut s = String::from("\x1b[?2026h\x1b[0m");
+    let title = format!("rtv — playlist ({}/{})", cur_i + 1, names.len());
+    s.push_str(&format!("\x1b[1;3H\x1b[1m{title}\x1b[0m"));
+    for (row, (i, name)) in names.iter().enumerate().skip(first).take(room).enumerate() {
+        let mark = if Some(i) == cur { "▶" } else { " " };
+        let (line, _) = renderer::truncate_to_width(&format!("{mark} {:>3}. {name}", i + 1), width);
+        let style = if Some(i) == cur { "\x1b[1;33m" } else { "" };
+        s.push_str(&format!("\x1b[{};3H{style}{line}\x1b[0m", row + 3));
     }
     s.push_str("\x1b[?2026l");
     let _ = out.write_all(s.as_bytes());
@@ -2100,6 +2146,7 @@ fn draw_hud_dispatch(
     paused: bool,
     osd: Option<&str>,
     extra: &str,
+    marks: &[f64],
     cache: &mut HudCache,
 ) {
     // Tiny terminal: HUD hidden — there's nothing legible to paint
@@ -2131,6 +2178,7 @@ fn draw_hud_dispatch(
         cols,
         hud_lines,
         extra,
+        marks,
     );
     // Transient OSD (track switch): replaces the HUD's main line
     // while active — it's part of the cache key, so it appears and
@@ -2212,6 +2260,7 @@ fn format_hud_lines(
     cols: u16,
     hud_lines: u16,
     extra: &str,
+    marks: &[f64],
 ) -> (String, String) {
     // LIVE (live = Some((base, edge))): time is measured from the
     // start of reception (clock.now() - base) and the bar represents
@@ -2250,7 +2299,17 @@ fn format_hud_lines(
 
     let bar_w = hud_bar_w(cols);
     let filled = ((frac * bar_w as f64).round() as usize).min(bar_w);
-    let bar = "█".repeat(filled) + &"░".repeat(bar_w - filled);
+    let mut bar_cells: Vec<char> = (0..bar_w).map(|i| if i < filled { '█' } else { '░' }).collect();
+    // Chapter marks (VOD): a thin bar where each chapter starts.
+    if live.is_none() {
+        for f in marks {
+            let i = ((f * bar_w as f64).round() as usize).min(bar_w.saturating_sub(1));
+            if let Some(c) = bar_cells.get_mut(i) {
+                *c = if *c == '█' { '▌' } else { '│' };
+            }
+        }
+    }
+    let bar: String = bar_cells.into_iter().collect();
     let audio_tag = if using_audio { "🔊" } else { "🔇" };
     // HW decode indicator ALWAYS visible (not just with --stats):
     // "⚡cuda" on the main line. Reflects the mid-stream fallback

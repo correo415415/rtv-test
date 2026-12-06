@@ -59,4 +59,10 @@ CALIDAD DEL PROYECTO
 24. [HECHO] ci/ y scripts/ traducidos al ingles; clippy a 0 avisos (default, gui, pulse/Termux,
     tests).
 
-Pendiente: 11 (GPU en la GUI) y subtitulos en la GUI.
+Hecho el 2026-12-06 (revision de mejoras): 11 (YUV->RGB en GPU en la GUI), subtitulos en la GUI
+(texto e imagen, desfase, cambio de pista de audio), colorimetria (matriz/rango), tone mapping HDR,
+desentrelazado, capitulos, teclas multimedia (MPRIS/SMTC), entrada por stdin, miniaturas en la barra
+de la GUI, lista en bucle/aleatoria/vista, volumen y velocidad recordados, test PGS real, tests nuevos
+en CI.
+
+Pendiente: chat de otras plataformas (YouTube, Kick).

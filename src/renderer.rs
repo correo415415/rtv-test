@@ -1540,7 +1540,7 @@ mod tests {
                 data.extend_from_slice(&f(x, y));
             }
         }
-        RgbFrame { width: w, height: h, pts: 0.0, serial: 0, data }
+        RgbFrame { width: w, height: h, pts: 0.0, serial: 0, data, yuv: None }
     }
 
     #[test]

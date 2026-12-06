@@ -126,7 +126,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libasound2-dev pkg-config patchelf clang libclang-dev nasm \
             meson ninja-build libva-dev libdrm-dev libgnutls28-dev ffmpeg \
-            pulseaudio pulseaudio-utils \
+            pulseaudio pulseaudio-utils dbus \
             xvfb xdotool imagemagick mesa-vulkan-drivers libvulkan1 \
             libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0
 
@@ -316,6 +316,20 @@ jobs:
           # without a PTY, and the integration test checks the output
           # PIXELS (red/blue halves on the correct side after rotating).
           python3 tests/integration_rotation.py /tmp/smoke-pkg/rtv
+
+      - name: Feature tests (controls, chapters, colors, PGS, stdin, MPRIS)
+        run: |
+          set -euo pipefail
+          # Relocatable package binary (no system FFmpeg); the apt ffmpeg
+          # only makes fixtures. PulseAudio (started by the dual input
+          # step) is still up. integration_mediakeys runs on a private
+          # session bus (dbus-run-session) and drives MPRIS with busctl.
+          python3 -m pip install --user --quiet pyte
+          for t in playback features color pgs stdin mediakeys; do
+            echo "::group::integration_$t"
+            python3 tests/integration_$t.py /tmp/smoke-pkg/rtv
+            echo "::endgroup::"
+          done
 
       # ---- GUI variant (--features gui) ----------------------------------
       # Built AFTER packaging the terminal binary because both builds
