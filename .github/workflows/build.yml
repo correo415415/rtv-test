@@ -26,7 +26,8 @@
 #     avfilter/avdevice/encoders, + dav1d for AV1 and VideoToolbox for hwdec),
 #     cached, and the dylibs are bundled with dylibbundler
 #     (@executable_path/libs) + ad-hoc re-signing (mandatory on arm64).
-#     Runners: macos-15-intel (macos-13 was retired in Dec 2025) and macos-14.
+#     Runners: macos-15-intel (macos-13 was retired in Dec 2025) and macos-15
+#     (macos-14 is no longer accepted by GitHub as of Dec 2026).
 #   * Termux/Android (x86_64 + aarch64): build and tests INSIDE
 #     termux/termux-docker containers (real Termux userland, no physical
 #     device) with scripts/build-termux.sh — the same script a user runs on
@@ -505,7 +506,7 @@ jobs:
         include:
           - runner: macos-15-intel   # last Intel runner available
             arch: x86_64
-          - runner: macos-14         # Apple Silicon
+          - runner: macos-15         # Apple Silicon
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
