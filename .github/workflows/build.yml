@@ -1,12 +1,13 @@
-# Builds rtv for Windows, Linux and macOS with FFmpeg 7.1 BUNDLED inside
+# Builds rtv for Windows, Linux and macOS with FFmpeg 8.1 BUNDLED inside
 # each artifact: the end user does NOT need to install FFmpeg.
 #
-# Why FFmpeg 7.1 exactly: ffmpeg-the-third 5.0 uses AVCodecID V410/V308
-# (they only exist since 7.1) and legacy AVCodec fields removed in 8.0
-# (see BUILD-WINDOWS.md). 7.1.x is the only branch that compiles.
+# Why FFmpeg 8.1: ffmpeg-the-third 6.0 supports FFmpeg 5.1-9.0; 8.1 is the
+# current stable branch that BtbN still publishes for Windows (the 7.1
+# branch is gone from "latest") and the one rtv is tested against
+# (see BUILD-WINDOWS.md).
 #
 # Per-OS strategy (all of it validated):
-#   * Linux (x86_64 + arm64): FFmpeg 7.1.5 built from source (minimal LGPL
+#   * Linux (x86_64 + arm64): FFmpeg 8.1.4 built from source (minimal LGPL
 #     config: decode only, + dav1d for AV1 and VAAPI for hwdec) and cached.
 #     The BtbN builds are NOT used here: their .so files carry implib-gen
 #     stubs that lazily dlopen libva/libvdpau/etc. and ABORT with an assert
@@ -18,9 +19,9 @@
 #     bundled with RPATH $ORIGIN (patchelf); user requirements:
 #     glibc >= 2.35 (Ubuntu 22.04+) and libasound2.
 #   * Windows (x86_64): BtbN "win64-lgpl-shared" (equivalent to the winget
-#     BtbN.FFmpeg.*.Shared.7.1 that BUILD-WINDOWS.md uses). FFMPEG_DIR + the
+#     BtbN.FFmpeg.*.Shared.8.1 that BUILD-WINDOWS.md uses). FFMPEG_DIR + the
 #     5 DLLs copied next to rtv.exe (Windows resolves DLLs from the exe dir).
-#   * macOS (x86_64 + arm64): there is no BtbN for macOS -> FFmpeg 7.1.5 is
+#   * macOS (x86_64 + arm64): there is no BtbN for macOS -> FFmpeg 8.1.4 is
 #     built from source (minimal LGPL config: decode only, no
 #     avfilter/avdevice/encoders, + dav1d for AV1 and VideoToolbox for hwdec),
 #     cached, and the dylibs are bundled with dylibbundler
@@ -57,14 +58,15 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # BtbN/FFmpeg-Builds for Windows. Careful: the "latest" release NO
-  # longer publishes the 7.1 branch (since Aug 2026 it only ships
-  # 8.1/9.0), so a dated autobuild tag that still keeps it is pinned +
-  # the exact asset name (it embeds the build's git hash, not derivable).
-  FF_WIN_TAG: "autobuild-2026-08-16-13-00"
-  FF_WIN_ASSET: "ffmpeg-n7.1.5-16-g9a4bb2c579-win64-lgpl-shared-7.1.zip"
-  # Source tarball for Linux and macOS (latest published 7.1.x).
-  FF_SRC_VERSION: "7.1.5"
+  # BtbN/FFmpeg-Builds for Windows: a dated autobuild tag is pinned + the
+  # exact asset name (it embeds the build's git hash, not derivable), so
+  # a new upstream build never changes CI behind our back. "latest" is
+  # avoided for the same reason (it already dropped 7.1 once).
+  FF_WIN_TAG: "autobuild-2026-12-05-12-43"
+  FF_WIN_ASSET: "ffmpeg-n8.1.4-3-gdda796fddf-win64-lgpl-shared-8.1.zip"
+  # Source tarball for Linux, macOS and Termux (latest published 8.1.x).
+  # Keep scripts/build-termux.sh's FF_VERSION default in sync.
+  FF_SRC_VERSION: "8.1.4"
 
 jobs:
   # ---------------------------------------------------------------- Linux --
@@ -364,7 +366,7 @@ jobs:
       # (native system TLS, verified in BtbN/FFmpeg-Builds
       # scripts.d/50-schannel.sh) — network playback works without
       # bundling anything extra.
-      - name: Download FFmpeg 7.1 shared (BtbN, pinned tag)
+      - name: Download FFmpeg 8.1 shared (BtbN, pinned tag)
         shell: pwsh
         run: |
           $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$env:FF_WIN_TAG/$env:FF_WIN_ASSET"
@@ -697,7 +699,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # FFmpeg 7.1.5 built INSIDE the container, cached across runs
+      # FFmpeg 8.1.4 built INSIDE the container, cached across runs
       # (the key includes the script in case the recipe changes).
       - name: FFmpeg cache (Termux)
         id: ffcache
@@ -743,7 +745,7 @@ jobs:
       - name: Fixtures + test deps (python, ffmpeg CLI, pulseaudio)
         run: |
           # ffmpeg from the Termux repos (8.x): as a test fixture ONLY.
-          # It does not interfere with the bundled 7.1 (different sonames
+          # It does not interfere with the bundled 8.1 (different sonames
           # and the rtv wrapper prepends its own LD_LIBRARY_PATH).
           # termux user (1000): the prefix is theirs, so the helper can
           # rewrite sources.list when rotating mirrors.
@@ -928,7 +930,7 @@ jobs:
             cat << 'TABLE'
           ## English
 
-          Self-contained binaries: **FFmpeg 7.1 is bundled inside every
+          Self-contained binaries: **FFmpeg 8.1 is bundled inside every
           package** — nothing else needs to be installed. The
           Linux/Windows/macOS packages also include **yt-dlp** (to play
           YouTube URLs and the like: `rtv <url>`); rtv will use the one on
@@ -963,7 +965,7 @@ jobs:
 
           ## Español
 
-          Binarios autocontenidos: **FFmpeg 7.1 va incluido dentro de cada
+          Binarios autocontenidos: **FFmpeg 8.1 va incluido dentro de cada
           paquete** — no hay que instalar nada más. Los paquetes de
           Linux/Windows/macOS incluyen además **yt-dlp** (para reproducir
           URLs de YouTube y demás: `rtv <url>`); rtv usará el del PATH si

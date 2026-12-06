@@ -408,9 +408,9 @@ fn decode_embedded(media: &Path, sidx: usize, out: &Mutex<Vec<SubEvent>>) -> Res
 
         let mut text = String::new();
         for rect in sub.rects() {
-            let piece = match rect {
-                ffmpeg::codec::subtitle::Rect::Text(t) => strip_html(t.get()),
-                ffmpeg::codec::subtitle::Rect::Ass(a) => ass_payload_text(a.get()),
+            let piece = match rect.kind() {
+                ffmpeg::codec::subtitle::Type::Text => strip_html(rect.text().unwrap_or("")),
+                ffmpeg::codec::subtitle::Type::Ass => ass_payload_text(rect.ass().unwrap_or("")),
                 _ => String::new(),
             };
             if !piece.trim().is_empty() {

@@ -6,11 +6,11 @@
 #
 # What it does:
 #   1. Installs the build dependencies with pkg (rust, clang, etc.).
-#   2. Builds FFmpeg 7.1.5 from source (minimal LGPL config, decode only)
-#      into $HOME/rtv-ffmpeg — Termux's own ffmpeg is newer and
-#      ffmpeg-the-third 5.0 does NOT build against 8.x (same reasons as
-#      BUILD-WINDOWS.md). The result is cached: re-running the script
-#      doesn't rebuild it.
+#   2. Builds FFmpeg 8.1.4 from source (minimal LGPL config, decode only)
+#      into $HOME/rtv-ffmpeg — the same pinned version as every other
+#      platform (Termux's own ffmpeg moves on its own schedule and pulls
+#      in many more libraries). The result is cached: re-running the
+#      script doesn't rebuild it.
 #   3. Builds rtv with `--no-default-features --features pulse`:
 #      cpal/AAudio doesn't work from a Termux console process; audio
 #      goes through PulseAudio (pkg install pulseaudio, see README).
@@ -19,7 +19,7 @@
 # an `rtv` wrapper in $PREFIX/bin with LD_LIBRARY_PATH already set.
 set -euo pipefail
 
-FF_VERSION="${FF_VERSION:-7.1.5}"
+FF_VERSION="${FF_VERSION:-8.1.4}"   # keep in sync with FF_SRC_VERSION in build.yml
 FF_PREFIX="${FF_PREFIX:-$HOME/rtv-ffmpeg}"
 NPROC="$(nproc 2>/dev/null || echo 2)"
 

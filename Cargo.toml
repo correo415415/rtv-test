@@ -8,8 +8,9 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 # --- Video and audio decoding ---
-# ffmpeg-the-third 5.0 with FFmpeg 7.1 (see BUILD-WINDOWS.md — important).
-ffmpeg-the-third = { version = "5.0", default-features = false, features = [
+# ffmpeg-the-third 6.0 (supports FFmpeg 5.1-9.0); rtv ships/tests
+# FFmpeg 8.1 (see BUILD-WINDOWS.md).
+ffmpeg-the-third = { version = "6.0", default-features = false, features = [
     "codec",
     "format",
     "software-scaling",

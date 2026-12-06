@@ -51,7 +51,7 @@ CALIDAD DEL PROYECTO
     seek en cada discontinuidad y aterrizaba en otro sitio (congelado de 7.5 s al volver del
     anuncio); (b) un seek con un anuncio en la ventana DVR aterrizaba el audio DENTRO del
     anuncio (hls::LandingFilter).
-23. [ANALIZADO, sin migrar] Migrar a FFmpeg 8.x (ffmpeg-the-third 6.0). Probado en una copia:
+23. [HECHO en rama ffmpeg-8.1, pendiente de CI] Migrar a FFmpeg 8.x (ffmpeg-the-third 6.0). Probado en una copia:
     compila con un unico cambio (subtitle::Rect -> RectRef::kind()/text()/ass()), 61/61 tests
     unitarios y 15/15 de integracion OK contra FFmpeg 8.1.4, y el directo de Twitch por https
     funciona (TLS con verificacion de certificado activada por defecto en 8.0).

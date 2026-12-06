@@ -72,7 +72,7 @@ look better on some content at a higher CPU cost.
 ## Features
 
 - **Any format FFmpeg swallows** (via `ffmpeg-the-third`, tested against
-  FFmpeg 7.1): H.264, HEVC, AV1, VP9… Video decode uses frame threading
+  FFmpeg 8.1): H.264, HEVC, AV1, VP9… Video decode uses frame threading
   across all cores.
 - **Real audio** with `cpal`: WASAPI on Windows, ALSA/PulseAudio on Linux,
   CoreAudio on macOS. Any source layout/format is converted to stereo f32
@@ -132,7 +132,7 @@ look better on some content at a higher CPU cost.
 
 Every [release](../../releases) ships **self-contained** packages for
 Windows (x86_64), Linux (x86_64/arm64), macOS (Intel/Apple Silicon) and
-**Termux/Android (aarch64/x86_64)** with **FFmpeg 7.1 bundled inside** —
+**Termux/Android (aarch64/x86_64)** with **FFmpeg 8.1 bundled inside** —
 no need to install FFmpeg or anything else:
 
 ```bash
@@ -166,10 +166,10 @@ cargo build --release
 #### macOS
 
 ```bash
-# NOTE: ffmpeg@7, not ffmpeg — brew now ships FFmpeg 8.x, which does NOT
-# build with ffmpeg-the-third 5.0 (same reason as in BUILD-WINDOWS.md).
-brew install ffmpeg@7 pkg-config
-export FFMPEG_DIR="$(brew --prefix ffmpeg@7)"   # ffmpeg@7 is keg-only
+# ffmpeg@8 = the 8.1 branch rtv is tested against (plain `ffmpeg` also
+# builds while it stays within 5.1-9.0, the range ffmpeg-the-third 6.0 supports).
+brew install ffmpeg@8 pkg-config
+export FFMPEG_DIR="$(brew --prefix ffmpeg@8)"   # ffmpeg@8 is keg-only
 cargo build --release
 ```
 
@@ -177,7 +177,7 @@ cargo build --release
 
 Full guide in [`BUILD-WINDOWS.md`](BUILD-WINDOWS.md). In short:
 
-1. Download `ffmpeg-n7.1-latest-win64-lgpl-shared.zip` from
+1. Download `ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip` from
    [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases).
 2. Unzip to `C:\ffmpeg\` (you should end up with `include`, `lib`, `bin`).
 3. `$env:FFMPEG_DIR = "C:\ffmpeg"` and add `C:\ffmpeg\bin` to `PATH`.
@@ -202,8 +202,8 @@ rtv video.mp4
 
 What the script takes care of:
 
-- **FFmpeg**: Termux repos already ship FFmpeg 8.x, which does **not**
-  build with `ffmpeg-the-third 5.0`. The script builds FFmpeg **7.1.5**
+- **FFmpeg**: the script builds the same pinned FFmpeg as the other
+  platforms (**8.1.4**, independent of the version Termux's repos ship)
   from source (decode-only, with dav1d) into `~/rtv-ffmpeg` — slow the
   first time, cached for every build after that.
 - **Audio**: cpal (AAudio/oboe) does not work in Termux console

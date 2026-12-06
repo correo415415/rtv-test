@@ -1,7 +1,7 @@
 # rtv — notas de arquitectura para trabajar en el repo
 
 Reproductor de vídeo **para terminal** en Rust (≈ 11.9 k líneas en `src/`), con GUI opcional.
-Decodifica con FFmpeg (`ffmpeg-the-third` 5.0), sincroniza al estilo **ffplay** (reloj maestro de
+Decodifica con FFmpeg (`ffmpeg-the-third` 6.0), sincroniza al estilo **ffplay** (reloj maestro de
 audio) y pinta con 6 backends de terminal: kitty, iTerm2, sixel, half-blocks, braille, ascii.
 Licencia MIT/Apache-2.0. Código y comentarios en **inglés** (los comentarios son largos y explican
 el *porqué* de cada bug histórico: léelos antes de "simplificar" algo). `todo.md` es el diario de
@@ -20,17 +20,17 @@ cargo clippy --release --all-targets [--features gui | --no-default-features --f
 ```
 
 - Features: `default = ["cpal-audio", "pulse"]`, `gui` opcional. Sin `gui` el binario es idéntico.
-- FFmpeg: la doc/CI fijan **7.1.x** (el crate 5.0 no compila con 8.x; ver BUILD-WINDOWS.md y la nota
-  final de `todo.md` sobre migrar a `ffmpeg-the-third` 6.0 + FFmpeg 8.1). Migración **probada en una
-  copia** (2026-12-06): con el crate 6.0 solo cambia `subs.rs` (`subtitle::Rect::Text/Ass` →
-  `rect.kind()` + `rect.text()/ass()`); contra FFmpeg 8.1.4 pasan 61/61 unitarios, 15/15 de
-  integración y el directo de Twitch por https. Ojo al enlazar contra un FFmpeg no del sistema: hace
+- FFmpeg: crate `ffmpeg-the-third` 6.0 (admite FFmpeg 5.1–9.0); la doc/CI fijan **8.1.4**
+  (`FF_SRC_VERSION`/`FF_WIN_TAG`/`FF_WIN_ASSET` en build.yml + `FF_VERSION` de build-termux.sh, en
+  sincronía). Migrado desde 5.0 + 7.1.5 el 2026-12-06 (rama `ffmpeg-8.1`): solo cambió `subs.rs`
+  (`subtitle::Rect::Text/Ass` → `rect.kind()` + `rect.text()/ass()`). FFmpeg ≥ 8.0 verifica TLS
+  por defecto (Twitch por https probado) y necesita nasm (no yasm). Ojo al enlazar contra un FFmpeg no del sistema: hace
   falta `RUSTFLAGS="-L native=$FF/lib"` (otras crates meten `/usr/lib` antes) además de `FFMPEG_DIR`. **En esta máquina (Ubuntu,
   FFmpeg 6.1 del sistema, libavcodec 60) `cargo check`/`cargo test` funcionan** (verificado 2026-12-05).
 - `Cargo.lock` está versionado y CI usa `--locked`. Ojo: pin quirúrgico de `windows 0.62.2` para
   `gpu-allocator` (sin él no compila la GUI en Windows).
 - CI: `.github/workflows/build.yml` (manual o tag `v*`): linux x86_64/arm64, windows, macos x2,
-  termux x2 (contenedor termux-docker), cada uno con FFmpeg 7.1.5 mínimo LGPL compilado/cacheado,
+  termux x2 (contenedor termux-docker), cada uno con FFmpeg 8.1.4 mínimo LGPL compilado/cacheado (Windows: BtbN),
   smoke tests en pty, red, dual input, rotación, GUI (Xvfb/Win32/Cocoa), empaquetado relocatable
   (RPATH `$ORIGIN`, `@executable_path`, DLLs junto al exe) + yt-dlp incluido. Job `release` publica.
 
@@ -199,8 +199,8 @@ Pendiente:
   relojes (lo mismo que la velocidad de reproducción, mejora 12).
 - GUI: escalado/conversión YUV→RGB en GPU (shader wgpu propio); hoy sws escala al tamaño de ventana
   y egui convierte RGB→RGBA en CPU al subir la textura.
-- Migrar a `ffmpeg-the-third` 6.0 + FFmpeg 8.1 (ver Compilar: probado en copia, falta decidir y
-  actualizar CI/BUILD-WINDOWS/build-termux).
+- Migración a `ffmpeg-the-third` 6.0 + FFmpeg 8.1.4 hecha en la rama `ffmpeg-8.1` (CI, BUILD-WINDOWS,
+  build-termux, READMEs): falta una pasada del CI completo antes de fusionar con `main`.
 
 Resuelto (2026-12-06): "← en directo con audio tarda 2-3 s" — medido en Twitch con audio: ←/→ aterrizan
 en 30-130 ms, sin parones > 0.4 s, avdiff de pocos ms. Integración: el fixture h264 de `run_all.py` usa

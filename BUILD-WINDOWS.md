@@ -9,17 +9,12 @@
 
 ## ⚠️ IMPORTANTE: versión de FFmpeg
 
-Este proyecto usa `ffmpeg-the-third 5.0`, que **soporta FFmpeg 5.1–8.1** en
-teoría, pero en la práctica **requiere FFmpeg 7.1.x en Windows** por dos
-motivos:
+Este proyecto usa `ffmpeg-the-third 6.0`, que soporta **FFmpeg 5.1–9.0**.
+El CI y los binarios publicados usan **FFmpeg 8.1.x**, y es la versión
+recomendada (la crate 5.0 anterior solo compilaba con 7.1.x; ya no aplica).
 
-1. Las variantes `V410` / `V308` / `V408` de `AVCodecID` (que la crate usa
-   sin gate `#[cfg]`) sólo existen desde FFmpeg 7.1.
-2. Los campos legacy del `AVCodec` (`supported_samplerates`, `sample_fmts`,
-   `pix_fmts`, `ch_layouts`) que la crate lee directamente **fueron eliminados
-   en FFmpeg 8.0** (sustituidos por `avcodec_get_supported_config`).
-
-→ La única versión que satisface ambas condiciones es **FFmpeg 7.1.x**.
+Ojo: desde FFmpeg 8.0 la verificación de certificados TLS está activa por
+defecto. Con los builds BtbN (schannel) funciona sin configurar nada.
 
 ## Ruta rápida y probada (5 minutos, sin vcpkg) — la misma del CI
 
@@ -27,22 +22,24 @@ Todos los comandos de esta guía son de **PowerShell** (ejecútalos desde
 Windows Terminal). El job `windows` del CI hace exactamente estos pasos
 con `shell: pwsh` en un runner `windows-latest`.
 
-### 1) Descargar FFmpeg **7.1 shared** (con .dll + .lib + include)
+### 1) Descargar FFmpeg **8.1 shared** (con .dll + .lib + include)
 
-El CI descarga este build oficial de BtbN (release `latest`):
+El CI fija un autobuild fechado de BtbN (`FF_WIN_TAG` / `FF_WIN_ASSET` en
+`build.yml`); en local vale el último de la rama 8.1:
 
 ```powershell
-$url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+$url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip"
 Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
 ```
 
 (También puedes bajarlo a mano de
 <https://github.com/BtbN/FFmpeg-Builds/releases> — cualquier
-`ffmpeg-n7.1*-win64-lgpl-shared*.zip` vale.)
+`ffmpeg-n8.1*-win64-lgpl-shared*.zip` vale.) Los builds BtbN requieren
+Windows 10 22H2 o posterior.
 
-⚠️ **Tiene que llevar `shared` en el nombre y ser rama `n7.1`**. Los
-`static` no traen los `.lib` que necesita el linker. `master` (que es 8.x)
-NO compila con esta versión de la crate.
+⚠️ **Tiene que llevar `shared` en el nombre**. Los `static` no traen los
+`.lib` que necesita el linker. Usa la rama `n8.1` (la probada); `master`
+puede ir por delante de lo que soporta la crate.
 
 ### 2) Descomprimir en una ruta sin espacios
 
@@ -62,9 +59,9 @@ C:\ffmpeg\
 ```
 
 El zip deja una carpeta interna tipo
-`ffmpeg-n7.1-latest-win64-lgpl-shared-7.1\`: hay que mover su **contenido**
+`ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\`: hay que mover su **contenido**
 directamente a `C:\ffmpeg\` (queremos `C:\ffmpeg\include`, no
-`C:\ffmpeg\ffmpeg-n7.1-...\include`). Es lo que hace el CI:
+`C:\ffmpeg\ffmpeg-n8.1-...\include`). Es lo que hace el CI:
 
 ```powershell
 Expand-Archive ffmpeg.zip -DestinationPath C:\ffdl
@@ -97,7 +94,7 @@ Verifica:
 
 ```powershell
 $env:FFMPEG_DIR    # → C:\ffmpeg
-ffmpeg -version    # → debería imprimir "ffmpeg version n7.1..."
+ffmpeg -version    # → debería imprimir "ffmpeg version n8.1..."
 ```
 
 ### 4) libclang: LLVM ≤ 18 (solo si bindgen crashea)
@@ -152,8 +149,8 @@ foreach ($fam in "avutil","avcodec","avformat","swscale","swresample") {
 }
 ```
 
-(Con FFmpeg 7.1 son `avutil-59`, `avcodec-61`, `avformat-61`, `swscale-8`
-y `swresample-5`.) El CI verifica esto con un smoke test: copia el paquete
+(Con FFmpeg 8.1 son `avutil-60`, `avcodec-62`, `avformat-62`, `swscale-9`
+y `swresample-6`.) El CI verifica esto con un smoke test: copia el paquete
 a otra ruta, quita `C:\ffmpeg\bin` del PATH y comprueba que
 `rtv.exe --version` arranca.
 
@@ -173,7 +170,7 @@ Si prefieres vcpkg:
 ```powershell
 git clone https://github.com/microsoft/vcpkg C:\vcpkg
 C:\vcpkg\bootstrap-vcpkg.bat
-# Importante: la rama de vcpkg debe corresponder a FFmpeg 7.1
+# La rama de vcpkg debe dar un FFmpeg entre 5.1 y 9.0 (recomendado 8.1)
 C:\vcpkg\vcpkg install ffmpeg[avcodec,avformat,swscale,swresample]:x64-windows
 $env:VCPKG_ROOT = "C:\vcpkg"
 cargo clean
@@ -206,14 +203,13 @@ la máquina de build si compilas FFmpeg tú mismo; con el FFmpeg del sistema
 
 ## Problemas comunes
 
-- **`avcodec-61.dll` no se encuentra al ejecutar** → o falta `C:\ffmpeg\bin`
+- **`avcodec-62.dll` no se encuentra al ejecutar** → o falta `C:\ffmpeg\bin`
   en el PATH, o esas DLL no están junto al `.exe`.
 - **`LINK : fatal error LNK1181: cannot open input file 'avcodec.lib'`** →
   descargaste el zip `static`. Usa el `shared`.
-- **`error[E0599]: no associated function or constant named V410`** →
-  Descargaste FFmpeg <7.1 (típicamente 7.0.x). Usa 7.1.x.
-- **`error[E0609]: no field 'supported_samplerates'`** → Descargaste
-  FFmpeg 8.x. Usa 7.1.x (`master`/`8.1` NO valen para esta crate).
+- **Errores de bindgen/compilación en `ffmpeg-sys-the-third`** → comprueba
+  que `FFMPEG_DIR` apunta a un FFmpeg 5.1–9.0 (recomendado 8.1.x) y que no
+  queda otro FFmpeg antiguo antes en el PATH.
 - **`Package 'alsa' not found`** → sólo en Linux. Instala `libasound2-dev`.
 - **Los colores se ven con líneas verticales gordas** → tu fuente no es
   cuadrada. Añade `--scale 0.5` o cambia la fuente a Cascadia Mono / Consolas.
