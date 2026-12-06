@@ -68,6 +68,8 @@ env:
   # Source tarball for Linux, macOS and Termux (latest published 8.1.x).
   # Keep scripts/build-termux.sh's FF_VERSION default in sync.
   FF_SRC_VERSION: "8.1.4"
+  # dav1d built from source on Linux (Ubuntu 22.04's is too old for 8.x).
+  DAV1D_VERSION: "1.5.1"
 
 jobs:
   # ---------------------------------------------------------------- Linux --
@@ -108,8 +110,10 @@ jobs:
           APTCONF
           sudo apt-get update
           # ffmpeg (the apt CLI) is only for generating the smoke test
-          # video; nasm for FFmpeg's x86 asm; dav1d/va/drm are dynamically
-          # linked and bundled into the artifact.
+          # video; nasm for FFmpeg's x86 asm; va/drm are dynamically
+          # linked and bundled into the artifact. dav1d is NOT taken from
+          # apt: 22.04 ships 0.9.2 and FFmpeg >= 8.0 requires dav1d >= 1.0
+          # -> built from source below (meson + ninja), same cache.
           # libgnutls28-dev: TLS for libavformat's https protocol (network
           # playback). GnuTLS is LGPLv2.1+ — it keeps the build's
           # "LGPL 2.1 or later" license (openssl/mbedtls would require
@@ -121,7 +125,7 @@ jobs:
           # integration test (tests/integration_gui.py).
           sudo apt-get install -y --no-install-recommends \
             libasound2-dev pkg-config patchelf clang libclang-dev nasm \
-            libdav1d-dev libva-dev libdrm-dev libgnutls28-dev ffmpeg \
+            meson ninja-build libva-dev libdrm-dev libgnutls28-dev ffmpeg \
             pulseaudio pulseaudio-utils \
             xvfb xdotool imagemagick mesa-vulkan-drivers libvulkan1 \
             libegl1 libgl1-mesa-dri libxkbcommon0 libxkbcommon-x11-0
@@ -131,12 +135,25 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/ffmpeg
-          key: ffmpeg-${{ env.FF_SRC_VERSION }}-dav1d-vaapi-gnutls-${{ matrix.runner }}-v1
+          key: ffmpeg-${{ env.FF_SRC_VERSION }}-dav1d${{ env.DAV1D_VERSION }}-vaapi-gnutls-${{ matrix.runner }}-v1
 
       - name: Build FFmpeg ${{ env.FF_SRC_VERSION }} from source (minimal LGPL)
         if: steps.ffcache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
+          # dav1d >= 1.0 (FFmpeg 8 requirement; 22.04's apt has 0.9.2),
+          # shared, into the same prefix: the packaging step's ldd closure
+          # picks libdav1d.so.7 up from $HOME/ffmpeg/lib like the rest.
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/dav1d.tar.gz \
+            "https://code.videolan.org/videolan/dav1d/-/archive/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.gz"
+          mkdir -p /tmp/dav1d-src
+          tar -xzf /tmp/dav1d.tar.gz -C /tmp/dav1d-src --strip-components=1
+          meson setup /tmp/dav1d-build /tmp/dav1d-src --prefix="$HOME/ffmpeg" \
+            --libdir=lib --buildtype=release --default-library=shared \
+            -Denable_tools=false -Denable_tests=false
+          ninja -C /tmp/dav1d-build install
+          export PKG_CONFIG_PATH="$HOME/ffmpeg/lib/pkgconfig"
+          pkg-config --modversion dav1d
           # GitHub mirror as primary (ffmpeg.org resets connections from
           # runners); fallback to the official tarball.
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/ffmpeg-src.tar \
@@ -174,6 +191,9 @@ jobs:
         run: |
           echo "FFMPEG_DIR=$HOME/ffmpeg" >> "$GITHUB_ENV"
           export FFMPEG_DIR="$HOME/ffmpeg"
+          # ld must resolve libavcodec's NEEDED libdav1d.so.7 (ours, not
+          # the system's .so.5) while linking.
+          export LD_LIBRARY_PATH="$HOME/ffmpeg/lib"
           cargo build --release --locked
 
       - name: Unit tests
@@ -305,6 +325,7 @@ jobs:
       - name: Build GUI variant (--features gui)
         run: |
           export FFMPEG_DIR="$HOME/ffmpeg"
+          export LD_LIBRARY_PATH="$HOME/ffmpeg/lib"
           cargo build --release --locked --features gui
 
       - name: GUI integration test (Xvfb + software rendering)
